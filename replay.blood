@@ -1,0 +1,118 @@
+namespace blood_exchange
+
+/// Deterministic genesis-replay verification report proving bit-for-bit equivalence between
+/// live venue execution and a clean replay from genesis.
+@derive(Eq, Show)
+pub struct ReplayReport {
+    pub venue_kind: VenueKind
+    pub events_replayed: u64
+    pub live_snapshot: VenueSnapshotHash
+    pub replayed_snapshot: VenueSnapshotHash
+    pub book_invariants_match: bool
+    pub ledger_accounts_match: bool
+    pub positions_match: bool
+    pub wire_digest_match: bool
+    pub bit_for_bit_identical: bool
+}
+
+/// Compares live vs replayed venue snapshots and fails with `Error.ReplayMismatch` on any
+/// divergence across orderbook, ledger, positions, or binary wire digests.
+priv fn compare_replay_snapshots(
+    venue_kind: VenueKind,
+    events_replayed: u64,
+    live_snap: VenueSnapshotHash,
+    rep_snap: VenueSnapshotHash,
+    book_eq: bool,
+    ledger_eq: bool,
+    positions_eq: bool,
+) -> ReplayReport fails { Error } {
+    let book_ok: bool = book_eq && live_snap.book_digest == rep_snap.book_digest
+    let ledger_ok: bool = ledger_eq && live_snap.ledger_digest == rep_snap.ledger_digest
+    let pos_ok: bool = positions_eq && live_snap.positions_digest == rep_snap.positions_digest
+    let wire_ok: bool = live_snap.wire_digest == rep_snap.wire_digest
+    let identical: bool = book_ok && ledger_ok && pos_ok && wire_ok && live_snap == rep_snap
+    if !identical {
+        fail Error.ReplayMismatch
+    }
+    ReplayReport {
+        venue_kind,
+        events_replayed,
+        live_snapshot: live_snap,
+        replayed_snapshot: rep_snap,
+        book_invariants_match: book_ok,
+        ledger_accounts_match: ledger_ok,
+        positions_match: pos_ok,
+        wire_digest_match: wire_ok,
+        bit_for_bit_identical: true,
+    }
+}
+
+/// Replays the complete recorded OUCH 5.0 event log of `live` into a brand-new `CashVenue`
+/// starting from genesis and verifies 100% bit-for-bit deterministic parity across:
+/// - `OrderBook` invariants and L2 depth
+/// - `blood_ledger` account balances and 2-phase pending holds
+/// - Resting order commitments
+/// - Outbound OUCH 5.0 + ITCH 5.0 `MoldUDP64` wire digests
+pub fn verify_cash_genesis_replay(live: CashVenue) -> ReplayReport fails { Error } {
+    let live_inv: CashInvariants = live.verify_invariants()?
+    let replayed: CashVenue = CashVenue.new(live.config())?
+    let traders: Vec<CashTraderGenesis> = live.genesis_traders()
+    for i in 0..traders.len() {
+        let g: CashTraderGenesis = traders[i]
+        let _ = replayed.register_trader(
+            g.trader_id,
+            g.country,
+            g.initial_quote_deposit,
+            g.initial_base_deposit,
+        )?
+    }
+    let events: Vec<CashEvent> = live.event_log()
+    for i in 0..events.len() {
+        let _ = replayed.process_event(events[i])?
+    }
+    let rep_inv: CashInvariants = replayed.verify_invariants()?
+    compare_replay_snapshots(
+        VenueKind.CashEquities,
+        events.len(),
+        live.snapshot_hash(),
+        replayed.snapshot_hash(),
+        live_inv.book == rep_inv.book,
+        live.ledger_snapshot() == replayed.ledger_snapshot(),
+        true,
+    )?
+}
+
+/// Replays the complete recorded event log of `live` into a brand-new `PerpVenue`
+/// starting from genesis and verifies 100% bit-for-bit deterministic parity across:
+/// - `OrderBook` invariants and L2 depth
+/// - `blood_ledger` wallet, fee, funding, dust, and insurance balances
+/// - Every trader's `blood_margin.Position` and backstop open interest
+/// - Outbound FIX SBE v1.0 `ExecutionReportSbe` and `MDIncrementalRefreshBook` wire digests
+pub fn verify_perp_genesis_replay(live: PerpVenue) -> ReplayReport fails { Error } {
+    let live_inv: PerpInvariants = live.verify_invariants()?
+    let replayed: PerpVenue = PerpVenue.new(live.config())?
+    let traders: Vec<PerpTraderGenesis> = live.genesis_traders()
+    for i in 0..traders.len() {
+        let g: PerpTraderGenesis = traders[i]
+        let _ = replayed.register_trader(
+            g.trader_id,
+            g.account_label,
+            g.country,
+            g.initial_deposit,
+        )?
+    }
+    let events: Vec<PerpEvent> = live.event_log()
+    for i in 0..events.len() {
+        let _ = replayed.process_event(events[i])?
+    }
+    let rep_inv: PerpInvariants = replayed.verify_invariants()?
+    compare_replay_snapshots(
+        VenueKind.PerpetualFutures,
+        events.len(),
+        live.snapshot_hash(),
+        replayed.snapshot_hash(),
+        live_inv.book == rep_inv.book,
+        live.ledger_snapshot() == replayed.ledger_snapshot(),
+        live.positions_snapshot() == replayed.positions_snapshot(),
+    )?
+}

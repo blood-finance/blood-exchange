@@ -1,0 +1,352 @@
+namespace blood_exchange
+
+/// Identifies the active venue profile sharing the deterministic execution core.
+@derive(Copy, Eq, Hash, Show)
+pub enum VenueKind {
+    CashEquities
+    PerpetualFutures
+}
+
+/// Recoverable domain, wire, risk, ledger, margin, and replay errors across both venues.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidConfig
+    UnknownTrader
+    DuplicateTrader
+    DuplicateClientRef
+    WireDecodeFailed
+    WireEncodeFailed
+    SymbolMismatch
+    InvalidOrder
+    OrderNotFound
+    InsufficientBalance
+    RiskConfigError
+    LedgerError(blood_ledger.Error)
+    BookError(blood_orderbook.Error)
+    MarginError(blood_margin.Error)
+    InvariantViolation
+    ReplayMismatch
+    Overflow
+    Io(str)
+}
+
+/// Deterministic ledger account IDs owned by a single registered trader.
+@derive(Copy, Eq, Hash, Show)
+pub struct TraderAccountIds {
+    pub trader_id: u64
+    pub quote_account_id: blood_ledger.U128
+    pub base_account_id: blood_ledger.U128
+}
+
+/// Monotonic sequence, ledger-timestamp, order-ID, transfer-ID, and match-number generator.
+@derive(Copy, Eq, Show)
+pub struct SequenceClock {
+    pub seq_num: u64
+    pub ledger_ts: u64
+    pub order_id: u64
+    pub transfer_id: u64
+    pub match_num: u64
+}
+
+pub fn SequenceClock.new() -> SequenceClock {
+    SequenceClock {
+        seq_num: 0,
+        ledger_ts: 0,
+        order_id: 0,
+        transfer_id: 0,
+        match_num: 0,
+    }
+}
+
+pub fn SequenceClock.next_seq(mut c: SequenceClock) -> u64 fails { Error } {
+    c.seq_num = c.seq_num.checked_add(1) catch { _ => fail Error.Overflow }
+    c.seq_num
+}
+
+pub fn SequenceClock.next_ledger_ts(mut c: SequenceClock) -> u64 fails { Error } {
+    c.ledger_ts = c.ledger_ts.checked_add(1) catch { _ => fail Error.Overflow }
+    c.ledger_ts
+}
+
+pub fn SequenceClock.next_order_id(mut c: SequenceClock) -> u64 fails { Error } {
+    c.order_id = c.order_id.checked_add(1) catch { _ => fail Error.Overflow }
+    c.order_id
+}
+
+pub fn SequenceClock.next_transfer_id(mut c: SequenceClock) -> blood_ledger.U128 fails { Error } {
+    c.transfer_id = c.transfer_id.checked_add(1) catch { _ => fail Error.Overflow }
+    blood_ledger.U128.from_u64(c.transfer_id)
+}
+
+pub fn SequenceClock.next_match_num(mut c: SequenceClock) -> u64 fails { Error } {
+    c.match_num = c.match_num.checked_add(1) catch { _ => fail Error.Overflow }
+    c.match_num
+}
+
+/// Composite key `(trader_id, client_ref)` for strict client-order idempotency.
+@derive(Eq, Hash, Show)
+pub struct ClientRefKey {
+    pub trader_id: u64
+    pub client_ref: str
+}
+
+/// Client-order idempotency registry preventing conflicting duplicate client references.
+pub struct IdempotencyTable {
+    priv seen: Map<ClientRefKey, u64>
+}
+
+pub fn IdempotencyTable.new() -> IdempotencyTable {
+    IdempotencyTable { seen: Map.new() }
+}
+
+/// Checks whether `(trader_id, client_ref)` has already been registered.
+pub fn IdempotencyTable.contains(t: IdempotencyTable, trader_id: u64, client_ref: str) -> bool {
+    let key: ClientRefKey = ClientRefKey {
+        trader_id,
+        client_ref: client_ref.clone(),
+    }
+    t.seen.lookup(key).is_some()
+}
+
+/// Registers `(trader_id, client_ref) -> assigned_order_id`, failing with
+/// `Error.DuplicateClientRef` if the key was already seen.
+pub fn IdempotencyTable.register(
+    mut t: IdempotencyTable,
+    trader_id: u64,
+    client_ref: str,
+    assigned_order_id: u64,
+) fails { Error } {
+    let key: ClientRefKey = ClientRefKey {
+        trader_id,
+        client_ref: client_ref.clone(),
+    }
+    if t.seen.lookup(key).is_some() {
+        fail Error.DuplicateClientRef
+    }
+    t.seen.insert(key, assigned_order_id)
+}
+
+/// Canonical 64-bit FNV-1a streaming digest for deterministic genesis-replay verification.
+@derive(Copy, Eq, Hash, Show)
+pub struct FnvHasher {
+    priv state: u64
+}
+
+priv const FNV_OFFSET_BASIS: u64 = 14_695_981_039_346_656_037u64
+priv const FNV_PRIME: u64 = 1_099_511_628_211u64
+
+pub fn FnvHasher.new() -> FnvHasher {
+    FnvHasher { state: FNV_OFFSET_BASIS }
+}
+
+pub fn FnvHasher.write_u8(mut h: FnvHasher, b: u8) {
+    h.state = (h.state ^ b.to_u64()).wrapping_mul(FNV_PRIME)
+}
+
+pub fn FnvHasher.write_u16(mut h: FnvHasher, v: u16) {
+    h.write_u8((v & 0xFFu16).to_u8())
+    h.write_u8(((v >> 8) & 0xFFu16).to_u8())
+}
+
+pub fn FnvHasher.write_u32(mut h: FnvHasher, v: u32) {
+    h.write_u8((v & 0xFFu32).to_u8())
+    h.write_u8(((v >> 8) & 0xFFu32).to_u8())
+    h.write_u8(((v >> 16) & 0xFFu32).to_u8())
+    h.write_u8(((v >> 24) & 0xFFu32).to_u8())
+}
+
+pub fn FnvHasher.write_u64(mut h: FnvHasher, v: u64) {
+    h.write_u8((v & 0xFF).to_u8())
+    h.write_u8(((v >> 8) & 0xFF).to_u8())
+    h.write_u8(((v >> 16) & 0xFF).to_u8())
+    h.write_u8(((v >> 24) & 0xFF).to_u8())
+    h.write_u8(((v >> 32) & 0xFF).to_u8())
+    h.write_u8(((v >> 40) & 0xFF).to_u8())
+    h.write_u8(((v >> 48) & 0xFF).to_u8())
+    h.write_u8(((v >> 56) & 0xFF).to_u8())
+}
+
+pub fn FnvHasher.write_i64(mut h: FnvHasher, v: i64) {
+    h.write_u64(v.to_u64())
+}
+
+pub fn FnvHasher.write_u128(mut h: FnvHasher, v: blood_ledger.U128) {
+    h.write_u64(v.lo)
+    h.write_u64(v.hi)
+}
+
+pub fn FnvHasher.write_bytes(mut h: FnvHasher, data: [u8]) {
+    h.write_u64(data.len())
+    for i in 0..data.len() {
+        h.write_u8(data[i])
+    }
+}
+
+pub fn FnvHasher.finish(h: FnvHasher) -> u64 {
+    h.state
+}
+
+/// Computes a deterministic canonical FNV-1a digest over the full sorted `blood_ledger.Ledger` state.
+pub fn hash_ledger_state(l: blood_ledger.Ledger) -> u64 {
+    let h: FnvHasher = FnvHasher.new()
+    let accounts: Vec<blood_ledger.Account> = l.snapshot_accounts()
+    h.write_u64(accounts.len())
+    h.write_u64(l.transfer_count())
+    h.write_u64(l.last_timestamp())
+    for i in 0..accounts.len() {
+        let a: blood_ledger.Account = accounts[i]
+        h.write_u128(a.id)
+        h.write_u32(a.ledger)
+        h.write_u16(a.code)
+        h.write_u16(a.flags.bits)
+        h.write_u128(a.debits_pending)
+        h.write_u128(a.debits_posted)
+        h.write_u128(a.credits_pending)
+        h.write_u128(a.credits_posted)
+        h.write_u64(a.timestamp)
+    }
+    h.finish()
+}
+
+/// Computes a deterministic canonical FNV-1a digest over `blood_orderbook.OrderBook` counters and L2 depth.
+pub fn hash_orderbook_state(b: blood_orderbook.OrderBook) -> u64 {
+    let h: FnvHasher = FnvHasher.new()
+    h.write_u64(b.order_count())
+    h.write_u64(b.bid_level_count())
+    h.write_u64(b.ask_level_count())
+    h.write_u64(b.last_seq())
+    let placed: blood_orderbook.U128 = b.total_placed_qty()
+    let filled: blood_orderbook.U128 = b.total_filled_qty()
+    let traded: blood_orderbook.U128 = b.total_traded_qty()
+    let cancelled: blood_orderbook.U128 = b.total_cancelled_qty()
+    let resting: blood_orderbook.U128 = b.total_resting_qty()
+    h.write_u64(placed.lo)
+    h.write_u64(placed.hi)
+    h.write_u64(filled.lo)
+    h.write_u64(filled.hi)
+    h.write_u64(traded.lo)
+    h.write_u64(traded.hi)
+    h.write_u64(cancelled.lo)
+    h.write_u64(cancelled.hi)
+    h.write_u64(resting.lo)
+    h.write_u64(resting.hi)
+    let snap: blood_orderbook.L2Snapshot = b.l2_snapshot(1_024)
+    h.write_u64(snap.bids.len())
+    for i in 0..snap.bids.len() {
+        h.write_u64(snap.bids[i].price_ticks)
+        h.write_u64(snap.bids[i].total_qty)
+        h.write_u64(snap.bids[i].order_count)
+    }
+    h.write_u64(snap.asks.len())
+    for i in 0..snap.asks.len() {
+        h.write_u64(snap.asks[i].price_ticks)
+        h.write_u64(snap.asks[i].total_qty)
+        h.write_u64(snap.asks[i].order_count)
+    }
+    h.finish()
+}
+
+/// Complete deterministic state fingerprint of a venue used by genesis replay verification.
+@derive(Copy, Eq, Hash, Show)
+pub struct VenueSnapshotHash {
+    pub venue_kind: VenueKind
+    pub seq_num: u64
+    pub book_digest: u64
+    pub ledger_digest: u64
+    pub positions_digest: u64
+    pub wire_digest: u64
+    pub combined_digest: u64
+}
+
+pub fn build_venue_snapshot_hash(
+    venue_kind: VenueKind,
+    seq_num: u64,
+    book_digest: u64,
+    ledger_digest: u64,
+    positions_digest: u64,
+    wire_digest: u64,
+) -> VenueSnapshotHash {
+    let h: FnvHasher = FnvHasher.new()
+    let kind_tag: u8 = match venue_kind {
+        .CashEquities => 1u8
+        .PerpetualFutures => 2u8
+    }
+    h.write_u8(kind_tag)
+    h.write_u64(seq_num)
+    h.write_u64(book_digest)
+    h.write_u64(ledger_digest)
+    h.write_u64(positions_digest)
+    h.write_u64(wire_digest)
+    VenueSnapshotHash {
+        venue_kind,
+        seq_num,
+        book_digest,
+        ledger_digest,
+        positions_digest,
+        wire_digest,
+        combined_digest: h.finish(),
+    }
+}
+
+/// Helper to apply a single atomic `blood_ledger` `TRANSFER_FLAG_LINKED` batch.
+/// Returns immediately if `batch` is empty; links all items except the final item.
+pub fn post_atomic_ledger_batch(
+    mut ledger: blood_ledger.Ledger,
+    batch: [blood_ledger.Transfer],
+) fails { Error } {
+    if batch.is_empty() {
+        return
+    }
+    let linked: Vec<blood_ledger.Transfer> = Vec.with_capacity(batch.len())
+    for i in 0..batch.len() {
+        let tx: blood_ledger.Transfer = batch[i]
+        let is_last: bool = i + 1 == batch.len()
+        let flags: blood_ledger.TransferFlags = if is_last {
+            blood_ledger.TransferFlags.from_bits(tx.flags.bits & ~blood_ledger.TRANSFER_FLAG_LINKED)
+        } else {
+            blood_ledger.TransferFlags.from_bits(tx.flags.bits | blood_ledger.TRANSFER_FLAG_LINKED)
+        }
+        linked.push(blood_ledger.Transfer { flags, ..tx })
+    }
+    let errs: Vec<blood_ledger.BatchError> = ledger.post_transfers(linked)
+    if !errs.is_empty() {
+        fail Error.LedgerError(errs[0].error)
+    }
+}
+
+/// Copies any byte slice or `Vec<u8>` into a freshly owned `Vec<u8>`.
+pub fn clone_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    out.push_bytes(data)
+    out
+}
+
+/// Formats a `u64` digest as a fixed 16-character lowercase hex string (`0x...`) using integer math only.
+pub fn format_hex_u64(v: u64) -> str {
+    let hex_chars: [u8] = "0123456789abcdef"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(18)
+    out.push_byte('0')
+    out.push_byte('x')
+    let shift: u64 = 60
+    for _ in 0..16 {
+        let nibble: u64 = (v >> shift) & 0xFu64
+        out.push_byte(hex_chars[nibble])
+        if shift >= 4 {
+            shift -= 4
+        }
+    }
+    std.text.from_utf8_slice(out) ?? "0x0000000000000000"
+}
+
+/// Formats a fixed-point `10^-4` quote integer (e.g. `1_855_000`) as `"185.50"` (2 decimals) or `"185.5000"`.
+pub fn format_scaled_usd(amount: u64, scale: u64) -> str {
+    let whole: u64 = amount / scale
+    let cents: u64 = ((amount % scale) * 100) / scale
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24)
+    out.push_byte('$')
+    out.push_u64(whole)
+    out.push_byte('.')
+    out.push_byte((cents / 10).to_u8() + '0')
+    out.push_byte((cents % 10).to_u8() + '0')
+    std.text.from_utf8_slice(out) ?? "$0.00"
+}

@@ -1,0 +1,60 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "blood_itch"
+      url: "https://github.com/blood-finance/blood-itch"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "0e0d0cdc7648336b4e3b42fc0a63fc7ad80e15a5"
+      hash: "blake3:051a0c46620fe0c8ee08d081e11c7bcd967f592ff2c56b16995ea32e3b85539d"
+    }
+    LockedDep {
+      name: "blood_ledger"
+      url: "https://github.com/blood-finance/blood-ledger"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "b69a0b3bc6a784b0db0387399dabb4a5228462ac"
+      hash: "blake3:7eaa46b96562fd0b5ee15909686373d2a5f5d24403cdcc0de3fdca2cfb79b172"
+    }
+    LockedDep {
+      name: "blood_margin"
+      url: "https://github.com/blood-finance/blood-margin"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "a22b9aaf5eb0de035f89618032781a1238acc902"
+      hash: "blake3:6db39cddd304ed734a3f059e7310d7ea9b9d0cdd69170294f678071e4e5af7d0"
+    }
+    LockedDep {
+      name: "blood_orderbook"
+      url: "https://github.com/blood-finance/blood-orderbook"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "9e35cdb088d9ab61ccb776b92b83740057769ef9"
+      hash: "blake3:1d63a45516828c0daf54c1cda1472374b1737dee5b5756529dac9329213e6f6d"
+    }
+    LockedDep {
+      name: "blood_ouch"
+      url: "https://github.com/blood-finance/blood-ouch"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "1992fd3b0cde904120f757afc1acc1b5983c8336"
+      hash: "blake3:3d93ccd32f2e2df1469ceb04f1ebd4a6ad292553179f8c0d66373bd1609a1e10"
+    }
+    LockedDep {
+      name: "blood_risk"
+      url: "https://github.com/blood-finance/blood-risk"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "4281d765246bf640c7c2f95846a2caadfbf42d5e"
+      hash: "blake3:550bc4463f2943d912f28571a73b6db1acda26853a4b74a794f3525a5fb2fccd"
+    }
+    LockedDep {
+      name: "blood_sbe"
+      url: "https://github.com/blood-finance/blood-sbe"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "1745923e3ce08361d8fc4db270f43e4aa3f9292d"
+      hash: "blake3:85bd0dc65be81113b51e0d7bf2f8b8838c45c34e61e8176b50c0d8ad3c8bc3da"
+    }
+  ]
+}

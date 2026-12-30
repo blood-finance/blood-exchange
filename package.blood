@@ -1,0 +1,64 @@
+Package {
+    name: "blood_exchange"
+    version: "0.1.0"
+    entry: "blood_exchange.main"
+    caps: [.Stdio, .Env]
+    deps: [
+        Dep {
+            name: "blood_orderbook"
+            source: .Git {
+                url: "https://github.com/blood-finance/blood-orderbook"
+                tag: "v0.1.0"
+            }
+            caps: []
+        }
+        Dep {
+            name: "blood_ledger"
+            source: .Git {
+                url: "https://github.com/blood-finance/blood-ledger"
+                tag: "v0.1.0"
+            }
+            caps: []
+        }
+        Dep {
+            name: "blood_margin"
+            source: .Git {
+                url: "https://github.com/blood-finance/blood-margin"
+                tag: "v0.1.0"
+            }
+            caps: []
+        }
+        Dep {
+            name: "blood_risk"
+            source: .Git {
+                url: "https://github.com/blood-finance/blood-risk"
+                tag: "v0.1.0"
+            }
+            caps: []
+        }
+        Dep {
+            name: "blood_ouch"
+            source: .Git {
+                url: "https://github.com/blood-finance/blood-ouch"
+                tag: "v0.1.0"
+            }
+            caps: []
+        }
+        Dep {
+            name: "blood_itch"
+            source: .Git {
+                url: "https://github.com/blood-finance/blood-itch"
+                tag: "v0.1.0"
+            }
+            caps: []
+        }
+        Dep {
+            name: "blood_sbe"
+            source: .Git {
+                url: "https://github.com/blood-finance/blood-sbe"
+                tag: "v0.1.0"
+            }
+            caps: []
+        }
+    ]
+}

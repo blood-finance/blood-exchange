@@ -1,0 +1,1725 @@
+namespace blood_exchange
+
+/// Ledger ID and system account IDs for `PerpVenue` (`PRICE_SCALE = 10^6` USD micro-units).
+pub const PERP_LEDGER_USD: u32 = 1u32
+
+priv const PERP_CODE_SYSTEM: u16 = 1u16
+priv const PERP_CODE_TRADER: u16 = 10u16
+priv const PERP_TX_DEPOSIT: u16 = 200u16
+priv const PERP_TX_FEE: u16 = 201u16
+priv const PERP_TX_REALIZED_PNL: u16 = 202u16
+priv const PERP_TX_FUNDING: u16 = 203u16
+priv const PERP_TX_DUST: u16 = 204u16
+priv const PERP_TX_LIQUIDATION: u16 = 205u16
+
+priv const PERP_TREASURY_ID: u64 = 1
+priv const PERP_FEE_VAULT_ID: u64 = 2
+priv const PERP_FUNDING_POOL_ID: u64 = 3
+priv const PERP_DUST_VAULT_ID: u64 = 4
+priv const PERP_INSURANCE_FUND_ID: u64 = 5
+priv const PERP_PNL_CLEARING_ID: u64 = 6
+
+/// Configuration for a single-market Perpetual Futures venue (`PerpVenue`).
+@derive(Eq, Show)
+pub struct PerpVenueConfig {
+    pub symbol: str
+    pub market_spec: blood_margin.MarketSpec
+    pub maker_fee_bps: u32
+    pub initial_mark_price: u64
+    pub initial_insurance_fund: u64
+    pub liquidation_fee_bps: u32
+    pub risk_policy: blood_risk.RiskPolicy
+}
+
+/// Genesis trader registration record preserved for deterministic genesis replay.
+@derive(Eq, Show)
+pub struct PerpTraderGenesis {
+    pub trader_id: u64
+    pub account_label: str
+    pub country: str
+    pub initial_deposit: u64
+}
+
+/// Single deterministic input event applied to `PerpVenue`.
+@derive(Eq, Show)
+pub enum PerpEvent {
+    SbeOrder {
+        now_secs: u64
+        timestamp_ns: u64
+        raw_sbe_frame: Vec<u8>
+    }
+    CancelOrder {
+        trader_id: u64
+        order_id: u64
+        timestamp_ns: u64
+    }
+    UpdateMarkPrice {
+        mark_price: u64
+        timestamp_ns: u64
+    }
+    SettleFunding {
+        funding_rate_scaled: i64
+        timestamp_ns: u64
+    }
+    SweepLiquidations {
+        timestamp_ns: u64
+    }
+}
+
+/// Complete deterministic output emitted by one `PerpVenue.process_event` step.
+@derive(Eq, Show)
+pub struct PerpStepOutput {
+    pub seq_num: u64
+    pub exec_reports: Vec<Vec<u8>>
+    pub md_refresh: Vec<u8>
+    pub fill_count: u64
+    pub total_filled_qty: u64
+    pub funding_settlement: Option<blood_margin.FundingSettlement>
+    pub liquidated_traders: Vec<u64>
+    pub rejected: bool
+}
+
+/// Verified runtime invariant summary returned by `PerpVenue.verify_invariants`.
+@derive(Eq, Show)
+pub struct PerpInvariants {
+    pub book: blood_orderbook.BookInvariants
+    pub ledger: Vec<blood_ledger.LedgerConservation>
+    pub total_long_oi: u64
+    pub total_short_oi: u64
+    pub insurance_fund_balance: i64
+    pub fee_vault_balance: u64
+    pub dust_vault_balance: i64
+    pub sbe_frames_verified: u64
+}
+
+priv struct PerpTrader {
+    ids: TraderAccountIds
+    account_label: str
+    country: str
+}
+
+priv struct PerpActiveOrder {
+    order_id: u64
+    trader_id: u64
+    cl_ord_id: str
+    side: blood_sbe.Side
+    orig_qty: u64
+    remaining_qty: u64
+    cum_qty: u64
+    price: u64
+}
+
+/// Perpetual Futures reference venue composing:
+/// - `blood_sbe` (FIX SBE v1.0 `NewOrderSingleSbe`, `ExecutionReportSbe`, CME MDP 3.0 `MDIncrementalRefreshBook`)
+/// - `blood_risk` (pre-trade velocity & signed net-exposure checks)
+/// - `blood_margin` (`can_open_order`, `evaluate_cross_account`, `unrealized_pnl`, `settle_funding` with `protocol_dust`)
+/// - `blood_orderbook` (deterministic price-time CLOB)
+/// - `blood_ledger` (double-entry wallet, fee, funding, dust, PnL clearing, and insurance fund accounting)
+///
+/// Zero production `needs {}` host services; zero IEEE-754 floats.
+pub struct PerpVenue {
+    priv config: PerpVenueConfig
+    priv clock: SequenceClock
+    priv exec_id_seq: u64
+    priv md_rpt_seq: u32
+    priv mark_price: u64
+    priv book: blood_orderbook.OrderBook
+    priv ledger: blood_ledger.Ledger
+    priv risk: blood_risk.RiskEngine
+    priv idempotency: IdempotencyTable
+    priv traders: Map<u64, PerpTrader>
+    priv trader_ids_ordered: Vec<u64>
+    priv account_to_trader: Map<str, u64>
+    priv genesis_traders: Vec<PerpTraderGenesis>
+    priv event_log: Vec<PerpEvent>
+    priv positions: Map<u64, blood_margin.Position>
+    priv backstop_position: blood_margin.Position
+    priv cached_wallets: Map<u64, i64>
+    priv active_orders: Map<u64, PerpActiveOrder>
+    priv wire_hasher: FnvHasher
+    priv emitted_sbe: Vec<Vec<u8>>
+}
+
+priv fn perp_trader_acct_id(trader_id: u64) -> blood_ledger.U128 {
+    blood_ledger.U128.from_u64(20_000 + trader_id)
+}
+
+priv fn clone_market_spec(spec: blood_margin.MarketSpec) -> blood_margin.MarketSpec {
+    let tiers: Vec<blood_margin.MarginTier> = Vec.with_capacity(spec.tiers.len())
+    for i in 0..spec.tiers.len() {
+        tiers.push(spec.tiers[i])
+    }
+    blood_margin.MarketSpec {
+        market_id: spec.market_id,
+        max_leverage: spec.max_leverage,
+        tiers,
+        fee_bps: spec.fee_bps,
+        tick_size: spec.tick_size,
+    }
+}
+
+priv fn clone_perp_config(cfg: PerpVenueConfig) -> PerpVenueConfig {
+    PerpVenueConfig {
+        symbol: cfg.symbol.clone(),
+        market_spec: clone_market_spec(cfg.market_spec),
+        maker_fee_bps: cfg.maker_fee_bps,
+        initial_mark_price: cfg.initial_mark_price,
+        initial_insurance_fund: cfg.initial_insurance_fund,
+        liquidation_fee_bps: cfg.liquidation_fee_bps,
+        risk_policy: clone_risk_policy(cfg.risk_policy),
+    }
+}
+
+priv fn empty_cross_position(market_id: u32) -> blood_margin.Position {
+    blood_margin.Position {
+        market_id,
+        side: blood_margin.PositionSide.Long,
+        mode: blood_margin.MarginMode.Cross,
+        qty: 0,
+        entry_price: 0,
+        isolated_collateral: 0,
+        realized_pnl: 0i64,
+    }
+}
+
+/// Converts a `blood_sbe.Decimal64` with exponent in `-6..=0` into `blood_margin` `PRICE_SCALE` (`10^6`).
+pub fn decimal64_to_price_scaled(d: blood_sbe.Decimal64) -> u64 fails { Error } {
+    if d.mantissa <= 0i64 {
+        fail Error.InvalidOrder
+    }
+    if d.exponent < -6i8 || d.exponent > 0i8 {
+        fail Error.InvalidOrder
+    }
+    let scale_pow: i8 = d.exponent + 6i8
+    let mult: u64 = 1
+    let steps: u64 = scale_pow.to_u64()
+    for _ in 0..steps {
+        mult *= 10
+    }
+    d.mantissa.to_u64().checked_mul(mult) catch { _ => fail Error.Overflow }
+}
+
+/// Converts a `blood_margin` `PRICE_SCALE` (`10^6`) price into a `blood_sbe.Decimal64`.
+pub fn price_scaled_to_decimal64(price: u64) -> blood_sbe.Decimal64 fails { Error } {
+    let m: i64 = blood_margin.u64_to_i64_checked(price) catch { e => fail Error.MarginError(e) }
+    blood_sbe.Decimal64.new(m, -6i8) catch { _ => fail Error.WireEncodeFailed }
+}
+
+/// Creates a brand-new `PerpVenue` from genesis with validated `MarketSpec`, `RiskEngine`,
+/// double-entry system accounts, and seeded Insurance Fund.
+pub fn PerpVenue.new(config: PerpVenueConfig) -> PerpVenue fails { Error } {
+    if config.symbol.is_empty() || config.initial_mark_price == 0 {
+        fail Error.InvalidConfig
+    }
+    if config.maker_fee_bps.to_u64() >= blood_margin.BPS_SCALE
+        || config.liquidation_fee_bps.to_u64() >= blood_margin.BPS_SCALE
+    {
+        fail Error.InvalidConfig
+    }
+    blood_margin.validate_market_spec(config.market_spec) catch { e => fail Error.MarginError(e) }
+    let risk: blood_risk.RiskEngine = blood_risk.RiskEngine.new(clone_risk_policy(config.risk_policy)) catch {
+        _ => fail Error.RiskConfigError
+    }
+
+    let clock: SequenceClock = SequenceClock.new()
+    let ledger: blood_ledger.Ledger = blood_ledger.Ledger.new()
+    let sys_ids: [u64] = [
+        PERP_TREASURY_ID,
+        PERP_FEE_VAULT_ID,
+        PERP_FUNDING_POOL_ID,
+        PERP_DUST_VAULT_ID,
+        PERP_INSURANCE_FUND_ID,
+        PERP_PNL_CLEARING_ID,
+    ]
+    for i in 0..sys_ids.len() {
+        let ts_sys: u64 = clock.next_ledger_ts()?
+        ledger.create_account(blood_ledger.Account.new(
+            blood_ledger.U128.from_u64(sys_ids[i]),
+            PERP_LEDGER_USD,
+            PERP_CODE_SYSTEM,
+            blood_ledger.AccountFlags.none(),
+            ts_sys,
+        )) catch { e => fail Error.LedgerError(e) }
+    }
+
+    if config.initial_insurance_fund != 0 {
+        let seed_tx: blood_ledger.Transfer = blood_ledger.Transfer.new(
+            clock.next_transfer_id()?,
+            blood_ledger.U128.from_u64(PERP_TREASURY_ID),
+            blood_ledger.U128.from_u64(PERP_INSURANCE_FUND_ID),
+            blood_ledger.U128.from_u64(config.initial_insurance_fund),
+            PERP_LEDGER_USD,
+            PERP_TX_DEPOSIT,
+            clock.next_ledger_ts()?,
+        )
+        ledger.post_transfer(seed_tx) catch { e => fail Error.LedgerError(e) }
+    }
+
+    let mid: u32 = config.market_spec.market_id
+    let mark: u64 = config.initial_mark_price
+    PerpVenue {
+        config: clone_perp_config(config),
+        clock,
+        exec_id_seq: 0,
+        md_rpt_seq: 0u32,
+        mark_price: mark,
+        book: blood_orderbook.OrderBook.new(),
+        ledger,
+        risk,
+        idempotency: IdempotencyTable.new(),
+        traders: Map.new(),
+        trader_ids_ordered: Vec.new(),
+        account_to_trader: Map.new(),
+        genesis_traders: Vec.new(),
+        event_log: Vec.new(),
+        positions: Map.new(),
+        backstop_position: empty_cross_position(mid),
+        cached_wallets: Map.new(),
+        active_orders: Map.new(),
+        wire_hasher: FnvHasher.new(),
+        emitted_sbe: Vec.new(),
+    }
+}
+
+/// Registers a cross-margin trader with a guarded USD wallet account in `blood_ledger`.
+pub fn PerpVenue.register_trader(
+    mut v: PerpVenue,
+    trader_id: u64,
+    account_label: str,
+    country: str,
+    initial_deposit: u64,
+) -> TraderAccountIds fails { Error } {
+    if trader_id == 0 || account_label.is_empty() || account_label.len() > blood_sbe.ACCOUNT_LEN {
+        fail Error.InvalidConfig
+    }
+    if !blood_risk.is_valid_country_code(country) {
+        fail Error.InvalidConfig
+    }
+    if v.traders.lookup(trader_id).is_some() || v.account_to_trader.lookup(account_label).is_some() {
+        fail Error.DuplicateTrader
+    }
+    let dep_i64: i64 = blood_margin.u64_to_i64_checked(initial_deposit) catch { e => fail Error.MarginError(e) }
+    let acct_id: blood_ledger.U128 = perp_trader_acct_id(trader_id)
+    let ts_acct: u64 = v.clock.next_ledger_ts()?
+    v.ledger.create_account(blood_ledger.Account.new(
+        acct_id,
+        PERP_LEDGER_USD,
+        PERP_CODE_TRADER,
+        blood_ledger.AccountFlags.from_bits(blood_ledger.ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS),
+        ts_acct,
+    )) catch { e => fail Error.LedgerError(e) }
+
+    if initial_deposit != 0 {
+        let dep: blood_ledger.Transfer = blood_ledger.Transfer.new(
+            v.clock.next_transfer_id()?,
+            blood_ledger.U128.from_u64(PERP_TREASURY_ID),
+            acct_id,
+            blood_ledger.U128.from_u64(initial_deposit),
+            PERP_LEDGER_USD,
+            PERP_TX_DEPOSIT,
+            v.clock.next_ledger_ts()?,
+        )
+        v.ledger.post_transfer(dep) catch { e => fail Error.LedgerError(e) }
+    }
+
+    let ids: TraderAccountIds = TraderAccountIds {
+        trader_id,
+        quote_account_id: acct_id,
+        base_account_id: blood_ledger.U128_ZERO,
+    }
+    v.traders.insert(trader_id, PerpTrader {
+        ids,
+        account_label: account_label.clone(),
+        country: country.clone(),
+    })
+    v.trader_ids_ordered.push(trader_id)
+    v.trader_ids_ordered.sort()
+    v.account_to_trader.insert(account_label.clone(), trader_id)
+    v.positions.insert(trader_id, empty_cross_position(v.config.market_spec.market_id))
+    v.cached_wallets.insert(trader_id, dep_i64)
+    v.genesis_traders.push(PerpTraderGenesis {
+        trader_id,
+        account_label: account_label.clone(),
+        country: country.clone(),
+        initial_deposit,
+    })
+    ids
+}
+
+priv fn account_net_credit_i64(acct: blood_ledger.Account) -> i64 fails { Error } {
+    if acct.credits_posted >= acct.debits_posted {
+        let diff: blood_ledger.U128 = blood_ledger.U128.checked_sub(acct.credits_posted, acct.debits_posted) catch {
+            e => fail Error.LedgerError(e)
+        }
+        if diff.hi != 0 {
+            fail Error.Overflow
+        }
+        blood_margin.u64_to_i64_checked(diff.lo) catch { e => fail Error.MarginError(e) }
+    } else {
+        let diff: blood_ledger.U128 = blood_ledger.U128.checked_sub(acct.debits_posted, acct.credits_posted) catch {
+            e => fail Error.LedgerError(e)
+        }
+        if diff.hi != 0 {
+            fail Error.Overflow
+        }
+        blood_margin.signed_from_magnitude(true, diff.lo) catch { e => fail Error.MarginError(e) }
+    }
+}
+
+/// Returns a trader's current wallet balance (`credits_posted - debits_posted`) from `blood_ledger`.
+pub fn PerpVenue.wallet_balance(v: PerpVenue, trader_id: u64) -> i64 fails { Error } {
+    let trader: PerpTrader = v.traders.lookup(trader_id) ?? fail Error.UnknownTrader
+    let acct: blood_ledger.Account = v.ledger.get_account(trader.ids.quote_account_id) ?? fail Error.InvariantViolation
+    account_net_credit_i64(acct)?
+}
+
+/// Returns a trader's current cross-margin position.
+pub fn PerpVenue.trader_position(v: PerpVenue, trader_id: u64) -> blood_margin.Position fails { Error } {
+    v.positions.lookup(trader_id) ?? fail Error.UnknownTrader
+}
+
+/// Evaluates a trader's live cross-margin portfolio summary via `blood_margin.evaluate_cross_account`.
+pub fn PerpVenue.trader_health(v: PerpVenue, trader_id: u64) -> blood_margin.CrossAccountSummary fails { Error } {
+    let wallet: i64 = v.wallet_balance(trader_id)?
+    let pos: blood_margin.Position = v.trader_position(trader_id)?
+    let list: Vec<blood_margin.Position> = if pos.qty != 0 { [pos] } else { [] }
+    blood_margin.evaluate_cross_account(
+        wallet,
+        list,
+        [clone_market_spec(v.config.market_spec)],
+        [v.mark_price],
+    ) catch { e => fail Error.MarginError(e) }
+}
+
+/// Returns the current venue mark price (`PRICE_SCALE = 10^6`).
+pub fn PerpVenue.mark_price(v: PerpVenue) -> u64 {
+    v.mark_price
+}
+
+/// Returns the Insurance Fund's current backstop position (maintaining balanced open interest).
+pub fn PerpVenue.backstop_position(v: PerpVenue) -> blood_margin.Position {
+    v.backstop_position
+}
+
+/// Returns a cloned copy of the venue configuration (used by genesis replay).
+pub fn PerpVenue.config(v: PerpVenue) -> PerpVenueConfig {
+    clone_perp_config(v.config)
+}
+
+/// Returns the recorded genesis trader deposits (used by genesis replay).
+pub fn PerpVenue.genesis_traders(v: PerpVenue) -> Vec<PerpTraderGenesis> {
+    let out: Vec<PerpTraderGenesis> = Vec.with_capacity(v.genesis_traders.len())
+    for i in 0..v.genesis_traders.len() {
+        let g: PerpTraderGenesis = v.genesis_traders[i]
+        out.push(PerpTraderGenesis {
+            trader_id: g.trader_id,
+            account_label: g.account_label.clone(),
+            country: g.country.clone(),
+            initial_deposit: g.initial_deposit,
+        })
+    }
+    out
+}
+
+/// Returns the recorded input event stream (used by genesis replay).
+pub fn PerpVenue.event_log(v: PerpVenue) -> Vec<PerpEvent> {
+    let out: Vec<PerpEvent> = Vec.with_capacity(v.event_log.len())
+    for i in 0..v.event_log.len() {
+        match v.event_log[i] {
+            .SbeOrder { now_secs, timestamp_ns, raw_sbe_frame } => {
+                out.push(PerpEvent.SbeOrder {
+                    now_secs,
+                    timestamp_ns,
+                    raw_sbe_frame: clone_bytes(raw_sbe_frame),
+                })
+            }
+            .CancelOrder { trader_id, order_id, timestamp_ns } => {
+                out.push(PerpEvent.CancelOrder { trader_id, order_id, timestamp_ns })
+            }
+            .UpdateMarkPrice { mark_price, timestamp_ns } => {
+                out.push(PerpEvent.UpdateMarkPrice { mark_price, timestamp_ns })
+            }
+            .SettleFunding { funding_rate_scaled, timestamp_ns } => {
+                out.push(PerpEvent.SettleFunding { funding_rate_scaled, timestamp_ns })
+            }
+            .SweepLiquidations { timestamp_ns } => {
+                out.push(PerpEvent.SweepLiquidations { timestamp_ns })
+            }
+        }
+    }
+    out
+}
+
+/// Returns a sorted snapshot of all `blood_ledger` accounts.
+pub fn PerpVenue.ledger_snapshot(v: PerpVenue) -> Vec<blood_ledger.Account> {
+    v.ledger.snapshot_accounts()
+}
+
+/// Returns all trader positions (in ascending `trader_id` order) plus the backstop position.
+pub fn PerpVenue.positions_snapshot(v: PerpVenue) -> Vec<blood_margin.Position> {
+    let out: Vec<blood_margin.Position> = Vec.new()
+    for i in 0..v.trader_ids_ordered.len() {
+        let tid: u64 = v.trader_ids_ordered[i]
+        if v.positions.lookup(tid) is .Some(pos) {
+            out.push(pos)
+        }
+    }
+    out.push(v.backstop_position)
+    out
+}
+
+/// Computes the canonical `VenueSnapshotHash` across book, ledger, positions, and SBE wire stream.
+pub fn PerpVenue.snapshot_hash(v: PerpVenue) -> VenueSnapshotHash {
+    let book_digest: u64 = hash_orderbook_state(v.book)
+    let ledger_digest: u64 = hash_ledger_state(v.ledger)
+    let ph: FnvHasher = FnvHasher.new()
+    ph.write_u64(v.mark_price)
+    let all_pos: Vec<blood_margin.Position> = v.positions_snapshot()
+    ph.write_u64(all_pos.len())
+    for i in 0..all_pos.len() {
+        let p: blood_margin.Position = all_pos[i]
+        ph.write_u32(p.market_id)
+        ph.write_u8(if p.side == blood_margin.PositionSide.Long { 1u8 } else { 2u8 })
+        ph.write_u64(p.qty)
+        ph.write_u64(p.entry_price)
+        ph.write_i64(p.realized_pnl)
+    }
+    build_venue_snapshot_hash(
+        VenueKind.PerpetualFutures,
+        v.clock.seq_num,
+        book_digest,
+        ledger_digest,
+        ph.finish(),
+        v.wire_hasher.finish(),
+    )
+}
+
+priv fn next_exec_id(mut v: PerpVenue) -> u64 fails { Error } {
+    v.exec_id_seq = v.exec_id_seq.checked_add(1) catch { _ => fail Error.Overflow }
+    v.exec_id_seq
+}
+
+priv fn emit_exec_report(
+    mut v: PerpVenue,
+    move rep: blood_sbe.ExecutionReportSbe,
+    mut out: Vec<Vec<u8>>,
+) fails { Error } {
+    let raw: Vec<u8> = blood_sbe.encode_sbe_message(blood_sbe.SbeMessage.ExecutionReport(move rep)) catch {
+        _ => fail Error.WireEncodeFailed
+    }
+    v.wire_hasher.write_u8(10u8)
+    v.wire_hasher.write_bytes(raw)
+    v.emitted_sbe.push(clone_bytes(raw))
+    out.push(raw)
+}
+
+priv fn clamp_i32_pos(v: u64) -> i32 {
+    if v > 2_147_483_647 {
+        2_147_483_647i32
+    } else {
+        v.to_i32()
+    }
+}
+
+priv fn emit_md_refresh(mut v: PerpVenue, timestamp_ns: u64) -> Vec<u8> fails { Error } {
+    let snap: blood_orderbook.L2Snapshot = v.book.l2_snapshot(5)
+    let entries: Vec<blood_sbe.MDEntry> = []
+    let sec_id: i32 = v.config.market_spec.market_id.to_i32()
+    if snap.bids.is_empty() {
+        v.md_rpt_seq = v.md_rpt_seq.wrapping_add(1u32)
+        entries.push(blood_sbe.MDEntry {
+            price: .None,
+            size: .None,
+            security_id: sec_id,
+            rpt_seq: v.md_rpt_seq,
+            num_orders: .None,
+            price_level: 1u8,
+            update_action: blood_sbe.MDUpdateAction.Delete,
+            entry_type: blood_sbe.MDEntryType.Bid,
+        })
+    } else {
+        for i in 0..snap.bids.len() {
+            v.md_rpt_seq = v.md_rpt_seq.wrapping_add(1u32)
+            let lvl: blood_orderbook.LevelSummary = snap.bids[i]
+            entries.push(blood_sbe.MDEntry {
+                price: .Some(price_scaled_to_decimal64(lvl.price_ticks)?),
+                size: .Some(clamp_i32_pos(lvl.total_qty)),
+                security_id: sec_id,
+                rpt_seq: v.md_rpt_seq,
+                num_orders: .Some(clamp_i32_pos(lvl.order_count)),
+                price_level: (i + 1).to_u8(),
+                update_action: blood_sbe.MDUpdateAction.Change,
+                entry_type: blood_sbe.MDEntryType.Bid,
+            })
+        }
+    }
+    if snap.asks.is_empty() {
+        v.md_rpt_seq = v.md_rpt_seq.wrapping_add(1u32)
+        entries.push(blood_sbe.MDEntry {
+            price: .None,
+            size: .None,
+            security_id: sec_id,
+            rpt_seq: v.md_rpt_seq,
+            num_orders: .None,
+            price_level: 1u8,
+            update_action: blood_sbe.MDUpdateAction.Delete,
+            entry_type: blood_sbe.MDEntryType.Offer,
+        })
+    } else {
+        for i in 0..snap.asks.len() {
+            v.md_rpt_seq = v.md_rpt_seq.wrapping_add(1u32)
+            let lvl: blood_orderbook.LevelSummary = snap.asks[i]
+            entries.push(blood_sbe.MDEntry {
+                price: .Some(price_scaled_to_decimal64(lvl.price_ticks)?),
+                size: .Some(clamp_i32_pos(lvl.total_qty)),
+                security_id: sec_id,
+                rpt_seq: v.md_rpt_seq,
+                num_orders: .Some(clamp_i32_pos(lvl.order_count)),
+                price_level: (i + 1).to_u8(),
+                update_action: blood_sbe.MDUpdateAction.Change,
+                entry_type: blood_sbe.MDEntryType.Offer,
+            })
+        }
+    }
+    let msg: blood_sbe.MDIncrementalRefreshBook = blood_sbe.MDIncrementalRefreshBook {
+        transact_time_ns: timestamp_ns,
+        match_event_indicator: 0x81u8,
+        entries,
+    }
+    let raw: Vec<u8> = blood_sbe.encode_sbe_message(blood_sbe.SbeMessage.MDIncrementalRefreshBook(msg)) catch {
+        _ => fail Error.WireEncodeFailed
+    }
+    v.wire_hasher.write_u8(11u8)
+    v.wire_hasher.write_bytes(raw)
+    v.emitted_sbe.push(clone_bytes(raw))
+    raw
+}
+
+/// Applies an exact integer fill `(fill_side, fill_qty, fill_price)` to `pos`, returning
+/// `(updated_position, realized_pnl_delta)` with conservative integer rounding and zero floats.
+priv fn apply_fill_to_position(
+    pos: blood_margin.Position,
+    fill_side: blood_margin.PositionSide,
+    fill_qty: u64,
+    fill_price: u64,
+) -> (blood_margin.Position, i64) fails { Error } {
+    if pos.qty == 0 {
+        return (
+            blood_margin.Position {
+                side: fill_side,
+                qty: fill_qty,
+                entry_price: fill_price,
+                ..pos
+            },
+            0i64,
+        )
+    }
+    if pos.side == fill_side {
+        let new_qty: u64 = pos.qty.checked_add(fill_qty) catch { _ => fail Error.Overflow }
+        let old_notional: blood_margin.Wide128 = blood_margin.mul_u64_wide(pos.qty, pos.entry_price)
+        let add_notional: blood_margin.Wide128 = blood_margin.mul_u64_wide(fill_qty, fill_price)
+        let total: blood_margin.Wide128 = blood_margin.add_wide128(old_notional, add_notional) catch {
+            e => fail Error.MarginError(e)
+        }
+        let (q, r) = blood_margin.div_rem_u128_by_u64(total, new_qty) catch {
+            e => fail Error.MarginError(e)
+        }
+        // Conservative entry price rounding: round UP for Long, DOWN for Short.
+        let avg_px: u64 = if fill_side == blood_margin.PositionSide.Long && r != 0 {
+            q.checked_add(1) catch { _ => fail Error.Overflow }
+        } else {
+            q
+        }
+        return (
+            blood_margin.Position {
+                qty: new_qty,
+                entry_price: avg_px,
+                ..pos
+            },
+            0i64,
+        )
+    }
+
+    // Opposite side: reduce, close, or flip with exact conservative realized PnL.
+    let close_qty: u64 = std.num.min(pos.qty, fill_qty)
+    let closing_slice: blood_margin.Position = blood_margin.Position {
+        qty: close_qty,
+        ..pos
+    }
+    let rpnl: i64 = blood_margin.unrealized_pnl(closing_slice, fill_price) catch {
+        e => fail Error.MarginError(e)
+    }
+    let cum_rpnl: i64 = pos.realized_pnl.checked_add(rpnl) catch { _ => fail Error.Overflow }
+
+    if fill_qty < pos.qty {
+        return (
+            blood_margin.Position {
+                qty: pos.qty - fill_qty,
+                realized_pnl: cum_rpnl,
+                ..pos
+            },
+            rpnl,
+        )
+    }
+    if fill_qty == pos.qty {
+        return (
+            blood_margin.Position {
+                qty: 0,
+                entry_price: 0,
+                realized_pnl: cum_rpnl,
+                ..pos
+            },
+            rpnl,
+        )
+    }
+    // Flip into opposite side.
+    (
+        blood_margin.Position {
+            side: fill_side,
+            qty: fill_qty - pos.qty,
+            entry_price: fill_price,
+            realized_pnl: cum_rpnl,
+            ..pos
+        },
+        rpnl,
+    )
+}
+
+priv fn clamp_nonneg_i64(v: i64) -> u64 {
+    if v < 0i64 { 0 } else { v.to_u64() }
+}
+
+/// Appends a signed settlement transfer between two system accounts (skipping zero amounts).
+priv fn queue_system_signed_transfer(
+    mut clock: SequenceClock,
+    signed_amt: i64,
+    pos_debit: blood_ledger.U128,
+    pos_credit: blood_ledger.U128,
+    tx_code: u16,
+    mut batch: Vec<blood_ledger.Transfer>,
+) fails { Error } {
+    if signed_amt == 0i64 {
+        return
+    }
+    let is_pos: bool = signed_amt > 0i64
+    let debit: blood_ledger.U128 = if is_pos { pos_debit } else { pos_credit }
+    let credit: blood_ledger.U128 = if is_pos { pos_credit } else { pos_debit }
+    batch.push(blood_ledger.Transfer.new(
+        clock.next_transfer_id()?,
+        debit,
+        credit,
+        blood_ledger.U128.from_u64(signed_amt.unsigned_abs()),
+        PERP_LEDGER_USD,
+        tx_code,
+        clock.next_ledger_ts()?,
+    ))
+}
+
+/// Appends a signed PnL settlement for a trader wallet against `PERP_PNL_CLEARING_ID`,
+/// covering any bankruptcy loss shortfall from `PERP_INSURANCE_FUND_ID`.
+priv fn queue_trader_pnl(
+    mut clock: SequenceClock,
+    wallet_avail: u64,
+    trader_acct_id: blood_ledger.U128,
+    rpnl: i64,
+    mut batch: Vec<blood_ledger.Transfer>,
+) -> u64 fails { Error } {
+    if rpnl == 0i64 {
+        return wallet_avail
+    }
+    if rpnl > 0i64 {
+        let gain: u64 = rpnl.to_u64()
+        batch.push(blood_ledger.Transfer.new(
+            clock.next_transfer_id()?,
+            blood_ledger.U128.from_u64(PERP_PNL_CLEARING_ID),
+            trader_acct_id,
+            blood_ledger.U128.from_u64(gain),
+            PERP_LEDGER_USD,
+            PERP_TX_REALIZED_PNL,
+            clock.next_ledger_ts()?,
+        ))
+        return wallet_avail.checked_add(gain) catch { _ => fail Error.Overflow }
+    }
+    queue_trader_debit(
+        mut clock,
+        wallet_avail,
+        trader_acct_id,
+        blood_ledger.U128.from_u64(PERP_PNL_CLEARING_ID),
+        rpnl.unsigned_abs(),
+        PERP_TX_REALIZED_PNL,
+        mut batch,
+    )?
+}
+
+/// Appends debit transfer(s) from a trader wallet to `dest_id`, automatically covering any
+/// bankruptcy shortfall from `PERP_INSURANCE_FUND_ID` so the trader wallet never underflows.
+priv fn queue_trader_debit(
+    mut clock: SequenceClock,
+    wallet_avail: u64,
+    trader_acct_id: blood_ledger.U128,
+    dest_id: blood_ledger.U128,
+    amount: u64,
+    tx_code: u16,
+    mut batch: Vec<blood_ledger.Transfer>,
+) -> u64 fails { Error } {
+    let rem_avail: u64 = wallet_avail
+    let from_trader: u64 = std.num.min(rem_avail, amount)
+    let shortfall: u64 = amount - from_trader
+    if from_trader != 0 {
+        batch.push(blood_ledger.Transfer.new(
+            clock.next_transfer_id()?,
+            trader_acct_id,
+            dest_id,
+            blood_ledger.U128.from_u64(from_trader),
+            PERP_LEDGER_USD,
+            tx_code,
+            clock.next_ledger_ts()?,
+        ))
+        rem_avail -= from_trader
+    }
+    if shortfall != 0 {
+        batch.push(blood_ledger.Transfer.new(
+            clock.next_transfer_id()?,
+            blood_ledger.U128.from_u64(PERP_INSURANCE_FUND_ID),
+            dest_id,
+            blood_ledger.U128.from_u64(shortfall),
+            PERP_LEDGER_USD,
+            PERP_TX_LIQUIDATION,
+            clock.next_ledger_ts()?,
+        ))
+    }
+    rem_avail
+}
+
+priv fn sync_cached_wallets(mut v: PerpVenue) fails { Error } {
+    for i in 0..v.trader_ids_ordered.len() {
+        let tid: u64 = v.trader_ids_ordered[i]
+        let bal: i64 = v.wallet_balance(tid)?
+        v.cached_wallets.insert(tid, bal)
+    }
+}
+
+priv fn map_sbe_side_to_book(s: blood_sbe.Side) -> blood_orderbook.Side {
+    match s {
+        .Buy => blood_orderbook.Side.Bid
+        .Sell => blood_orderbook.Side.Ask
+    }
+}
+
+priv fn map_sbe_side_to_margin(s: blood_sbe.Side) -> blood_margin.PositionSide {
+    match s {
+        .Buy => blood_margin.PositionSide.Long
+        .Sell => blood_margin.PositionSide.Short
+    }
+}
+
+priv fn map_sbe_tif(t: blood_sbe.TimeInForce) -> blood_orderbook.TimeInForce {
+    match t {
+        .Day | .Gtc => blood_orderbook.TimeInForce.Gtc
+        .Ioc => blood_orderbook.TimeInForce.Ioc
+        .Fok => blood_orderbook.TimeInForce.Fok
+    }
+}
+
+/// Processes a single `PerpEvent` (`SbeOrder`, `CancelOrder`, `UpdateMarkPrice`,
+/// `SettleFunding`, or `SweepLiquidations`) deterministically.
+pub fn PerpVenue.process_event(mut v: PerpVenue, ev: PerpEvent) -> PerpStepOutput fails { Error } {
+    match ev {
+        .SbeOrder { now_secs, timestamp_ns, raw_sbe_frame } => {
+            let decoded: blood_sbe.SbeMessage = blood_sbe.decode_sbe_message(raw_sbe_frame) catch {
+                _ => fail Error.WireDecodeFailed
+            }
+            let .NewOrderSingle(nos) = decoded else {
+                fail Error.WireDecodeFailed
+            }
+            let trader_id: u64 = v.account_to_trader.lookup(nos.account) ?? fail Error.UnknownTrader
+            let trader: PerpTrader = v.traders.lookup(trader_id) ?? fail Error.UnknownTrader
+            v.event_log.push(PerpEvent.SbeOrder {
+                now_secs,
+                timestamp_ns,
+                raw_sbe_frame: clone_bytes(raw_sbe_frame),
+            })
+            let seq_num: u64 = v.clock.next_seq()?
+            v.handle_sbe_order(trader_id, trader, now_secs, timestamp_ns, seq_num, nos)?
+        }
+        .CancelOrder { trader_id, order_id, timestamp_ns } => {
+            let .Some(ord) = v.active_orders.lookup(order_id) else {
+                fail Error.OrderNotFound
+            }
+            if ord.trader_id != trader_id {
+                fail Error.OrderNotFound
+            }
+            v.event_log.push(PerpEvent.CancelOrder { trader_id, order_id, timestamp_ns })
+            let seq_num: u64 = v.clock.next_seq()?
+            v.handle_cancel(order_id, timestamp_ns, seq_num)?
+        }
+        .UpdateMarkPrice { mark_price, timestamp_ns } => {
+            if mark_price == 0 {
+                fail Error.InvalidOrder
+            }
+            v.event_log.push(PerpEvent.UpdateMarkPrice { mark_price, timestamp_ns })
+            let seq_num: u64 = v.clock.next_seq()?
+            v.mark_price = mark_price
+            PerpStepOutput {
+                seq_num,
+                exec_reports: [],
+                md_refresh: [],
+                fill_count: 0,
+                total_filled_qty: 0,
+                funding_settlement: .None,
+                liquidated_traders: [],
+                rejected: false,
+            }
+        }
+        .SettleFunding { funding_rate_scaled, timestamp_ns } => {
+            v.event_log.push(PerpEvent.SettleFunding { funding_rate_scaled, timestamp_ns })
+            let seq_num: u64 = v.clock.next_seq()?
+            v.handle_settle_funding(funding_rate_scaled, timestamp_ns, seq_num)?
+        }
+        .SweepLiquidations { timestamp_ns } => {
+            v.event_log.push(PerpEvent.SweepLiquidations { timestamp_ns })
+            let seq_num: u64 = v.clock.next_seq()?
+            v.handle_sweep_liquidations(timestamp_ns, seq_num)?
+        }
+    }
+}
+
+priv fn PerpVenue.handle_sbe_order(
+    mut v: PerpVenue,
+    trader_id: u64,
+    trader: PerpTrader,
+    now_secs: u64,
+    timestamp_ns: u64,
+    seq_num: u64,
+    nos: blood_sbe.NewOrderSingleSbe,
+) -> PerpStepOutput fails { Error } {
+    let reports: Vec<Vec<u8>> = []
+
+    if nos.security_id != v.config.market_spec.market_id.to_i32() || nos.order_qty == 0u32 {
+        emit_exec_report(mut v, move blood_sbe.ExecutionReportSbe {
+            order_id: 0,
+            exec_id: next_exec_id(mut v)?,
+            cl_ord_id: nos.cl_ord_id.clone(),
+            security_id: nos.security_id,
+            side: nos.side,
+            exec_type: blood_sbe.ExecType.Rejected,
+            ord_status: blood_sbe.OrdStatus.Rejected,
+            last_qty: 0u32,
+            leaves_qty: 0u32,
+            cum_qty: 0u32,
+            last_px: .None,
+            transact_time_ns: timestamp_ns,
+            fills: [],
+            reject_reason: "INVALID_ORDER",
+        }, mut reports)?
+        return PerpStepOutput {
+            seq_num,
+            exec_reports: reports,
+            md_refresh: [],
+            fill_count: 0,
+            total_filled_qty: 0,
+            funding_settlement: .None,
+            liquidated_traders: [],
+            rejected: true,
+        }
+    }
+
+    if v.idempotency.contains(trader_id, nos.cl_ord_id) {
+        emit_exec_report(mut v, move blood_sbe.ExecutionReportSbe {
+            order_id: 0,
+            exec_id: next_exec_id(mut v)?,
+            cl_ord_id: nos.cl_ord_id.clone(),
+            security_id: nos.security_id,
+            side: nos.side,
+            exec_type: blood_sbe.ExecType.Rejected,
+            ord_status: blood_sbe.OrdStatus.Rejected,
+            last_qty: 0u32,
+            leaves_qty: 0u32,
+            cum_qty: 0u32,
+            last_px: .None,
+            transact_time_ns: timestamp_ns,
+            fills: [],
+            reject_reason: "DUPLICATE_CL_ORD_ID",
+        }, mut reports)?
+        return PerpStepOutput {
+            seq_num,
+            exec_reports: reports,
+            md_refresh: [],
+            fill_count: 0,
+            total_filled_qty: 0,
+            funding_settlement: .None,
+            liquidated_traders: [],
+            rejected: true,
+        }
+    }
+
+    let limit_px: u64 = match nos.ord_type {
+        .Limit => {
+            let .Some(d) = nos.price else {
+                emit_exec_report(mut v, move blood_sbe.ExecutionReportSbe {
+                    order_id: 0,
+                    exec_id: next_exec_id(mut v)?,
+                    cl_ord_id: nos.cl_ord_id.clone(),
+                    security_id: nos.security_id,
+                    side: nos.side,
+                    exec_type: blood_sbe.ExecType.Rejected,
+                    ord_status: blood_sbe.OrdStatus.Rejected,
+                    last_qty: 0u32,
+                    leaves_qty: 0u32,
+                    cum_qty: 0u32,
+                    last_px: .None,
+                    transact_time_ns: timestamp_ns,
+                    fills: [],
+                    reject_reason: "MISSING_LIMIT_PRICE",
+                }, mut reports)?
+                return PerpStepOutput {
+                    seq_num,
+                    exec_reports: reports,
+                    md_refresh: [],
+                    fill_count: 0,
+                    total_filled_qty: 0,
+                    funding_settlement: .None,
+                    liquidated_traders: [],
+                    rejected: true,
+                }
+            }
+            decimal64_to_price_scaled(d)?
+        }
+        .Market => 0
+    }
+    let ref_px: u64 = if limit_px != 0 { limit_px } else { v.mark_price }
+    let qty_u64: u64 = nos.order_qty.to_u64()
+    let notional_u64: u64 = blood_margin.position_notional(qty_u64, ref_px) catch {
+        e => fail Error.MarginError(e)
+    }
+
+    // 1. Pre-trade `blood_risk` check.
+    let notional_i64: i64 = blood_margin.u64_to_i64_checked(notional_u64) catch { e => fail Error.MarginError(e) }
+    let signed_delta: i64 = if nos.side == blood_sbe.Side.Buy { notional_i64 } else { 0i64 - notional_i64 }
+    let risk_req: blood_risk.RiskCheckRequest = blood_risk.RiskCheckRequest {
+        account_id: trader_id,
+        instrument_id: v.config.market_spec.market_id.to_u64(),
+        amount_minor: notional_u64,
+        signed_delta,
+        currency: "USD",
+        country: trader.country.clone(),
+        timestamp_unix: now_secs,
+    }
+    if v.risk.evaluate(risk_req).is_declined() {
+        emit_exec_report(mut v, move blood_sbe.ExecutionReportSbe {
+            order_id: 0,
+            exec_id: next_exec_id(mut v)?,
+            cl_ord_id: nos.cl_ord_id.clone(),
+            security_id: nos.security_id,
+            side: nos.side,
+            exec_type: blood_sbe.ExecType.Rejected,
+            ord_status: blood_sbe.OrdStatus.Rejected,
+            last_qty: 0u32,
+            leaves_qty: 0u32,
+            cum_qty: 0u32,
+            last_px: .None,
+            transact_time_ns: timestamp_ns,
+            fills: [],
+            reject_reason: "RISK_LIMIT",
+        }, mut reports)?
+        return PerpStepOutput {
+            seq_num,
+            exec_reports: reports,
+            md_refresh: [],
+            fill_count: 0,
+            total_filled_qty: 0,
+            funding_settlement: .None,
+            liquidated_traders: [],
+            rejected: true,
+        }
+    }
+
+    // 2. Pre-trade `blood_margin.can_open_order` cross-margin check!
+    let wallet_bal: i64 = v.wallet_balance(trader_id)?
+    let cur_pos: blood_margin.Position = v.trader_position(trader_id)?
+    let pos_slice: Vec<blood_margin.Position> = if cur_pos.qty != 0 { [cur_pos] } else { [] }
+    let margin_req: blood_margin.OrderRequest = blood_margin.OrderRequest {
+        market_id: v.config.market_spec.market_id,
+        side: map_sbe_side_to_margin(nos.side),
+        qty: qty_u64,
+        limit_price: ref_px,
+    }
+    let margin_res: Result<blood_margin.OrderMarginCheck, blood_margin.Error> = try blood_margin.can_open_order(
+        wallet_bal,
+        pos_slice,
+        [clone_market_spec(v.config.market_spec)],
+        [v.mark_price],
+        margin_req,
+    )
+    let margin_reject: Option<str> = match margin_res {
+        .Ok(chk) => if chk.allowed { .None } else { .Some("INSUFFICIENT_MARGIN") }
+        .Err(me) => {
+            if me == blood_margin.Error.MaxNotionalExceeded {
+                .Some("MAX_NOTIONAL_EXCEEDED")
+            } else {
+                fail Error.MarginError(me)
+            }
+        }
+    }
+    if margin_reject is .Some(reason) {
+        emit_exec_report(mut v, move blood_sbe.ExecutionReportSbe {
+            order_id: 0,
+            exec_id: next_exec_id(mut v)?,
+            cl_ord_id: nos.cl_ord_id.clone(),
+            security_id: nos.security_id,
+            side: nos.side,
+            exec_type: blood_sbe.ExecType.Rejected,
+            ord_status: blood_sbe.OrdStatus.Rejected,
+            last_qty: 0u32,
+            leaves_qty: 0u32,
+            cum_qty: 0u32,
+            last_px: .None,
+            transact_time_ns: timestamp_ns,
+            fills: [],
+            reject_reason: reason,
+        }, mut reports)?
+        return PerpStepOutput {
+            seq_num,
+            exec_reports: reports,
+            md_refresh: [],
+            fill_count: 0,
+            total_filled_qty: 0,
+            funding_settlement: .None,
+            liquidated_traders: [],
+            rejected: true,
+        }
+    }
+
+    // 3. Match in `blood_orderbook.OrderBook`.
+    let oid: u64 = v.clock.next_order_id()?
+    let book_tif: blood_orderbook.TimeInForce = map_sbe_tif(nos.time_in_force)
+    let book_req: blood_orderbook.OrderRequest = match nos.ord_type {
+        .Limit => blood_orderbook.OrderRequest.limit(
+            oid,
+            trader_id,
+            map_sbe_side_to_book(nos.side),
+            limit_px,
+            qty_u64,
+            book_tif,
+            blood_orderbook.StpPolicy.CancelNewest,
+        )
+        .Market => blood_orderbook.OrderRequest.market(
+            oid,
+            trader_id,
+            map_sbe_side_to_book(nos.side),
+            qty_u64,
+            blood_orderbook.TimeInForce.Ioc,
+            blood_orderbook.StpPolicy.CancelNewest,
+        )
+    }
+    let book_events: Vec<blood_orderbook.BookEvent> = v.book.place_order(book_req) catch {
+        e => fail Error.BookError(e)
+    }
+    if book_events.len() == 1 {
+        if book_events[0] is .FokRejected { .. } {
+            v.idempotency.register(trader_id, nos.cl_ord_id, oid)?
+            emit_exec_report(mut v, move blood_sbe.ExecutionReportSbe {
+                order_id: oid,
+                exec_id: next_exec_id(mut v)?,
+                cl_ord_id: nos.cl_ord_id.clone(),
+                security_id: nos.security_id,
+                side: nos.side,
+                exec_type: blood_sbe.ExecType.Canceled,
+                ord_status: blood_sbe.OrdStatus.Canceled,
+                last_qty: 0u32,
+                leaves_qty: 0u32,
+                cum_qty: 0u32,
+                last_px: .None,
+                transact_time_ns: timestamp_ns,
+                fills: [],
+                reject_reason: "FOK_REJECTED",
+            }, mut reports)?
+            return PerpStepOutput {
+                seq_num,
+                exec_reports: reports,
+                md_refresh: [],
+                fill_count: 0,
+                total_filled_qty: 0,
+                funding_settlement: .None,
+                liquidated_traders: [],
+                rejected: true,
+            }
+        }
+    }
+
+    let risk_commit: blood_risk.RiskDecision = v.risk.evaluate_and_record(risk_req)
+    if risk_commit.is_declined() {
+        fail Error.InvariantViolation
+    }
+    v.idempotency.register(trader_id, nos.cl_ord_id, oid)?
+
+    // 4. Process fills, update positions, settle fees & realized PnL in `blood_ledger`.
+    let fills: Vec<blood_orderbook.Fill> = []
+    let rested_qty: u64 = 0
+    for i in 0..book_events.len() {
+        match book_events[i] {
+            .Filled(f) => { fills.push(f) }
+            .Accepted { order_id: _, side: _, price_ticks: _, qty, seq: _ } => { rested_qty = qty }
+            .Cancelled { .. } | .StpCancelled { .. } | .FokRejected { .. } | .PostOnlyRejected { .. } => {}
+        }
+    }
+
+    // Track per-trader running available wallet balance across fills in this atomic step.
+    let running_avail: Map<u64, u64> = Map.new()
+    for i in 0..v.trader_ids_ordered.len() {
+        let tid: u64 = v.trader_ids_ordered[i]
+        let bal: i64 = v.wallet_balance(tid)?
+        running_avail.insert(tid, clamp_nonneg_i64(bal))
+    }
+
+    let batch: Vec<blood_ledger.Transfer> = []
+    let taker_fill_entries: Vec<blood_sbe.FillEntry> = []
+    let total_filled_qty: u64 = 0
+    let last_fill_px: u64 = 0
+    let taker_margin_side: blood_margin.PositionSide = map_sbe_side_to_margin(nos.side)
+    let maker_margin_side: blood_margin.PositionSide = if taker_margin_side == blood_margin.PositionSide.Long {
+        blood_margin.PositionSide.Short
+    } else {
+        blood_margin.PositionSide.Long
+    }
+
+    for i in 0..fills.len() {
+        let f: blood_orderbook.Fill = fills[i]
+        total_filled_qty = total_filled_qty.checked_add(f.qty) catch { _ => fail Error.Overflow }
+        last_fill_px = f.price_ticks
+        let fill_notional: u64 = blood_margin.position_notional(f.qty, f.price_ticks) catch {
+            e => fail Error.MarginError(e)
+        }
+        let taker_fee: u64 = blood_margin.mul_div_ceil_u64(
+            fill_notional,
+            v.config.market_spec.fee_bps.to_u64(),
+            blood_margin.BPS_SCALE,
+        ) catch { e => fail Error.MarginError(e) }
+        let maker_fee: u64 = blood_margin.mul_div_ceil_u64(
+            fill_notional,
+            v.config.maker_fee_bps.to_u64(),
+            blood_margin.BPS_SCALE,
+        ) catch { e => fail Error.MarginError(e) }
+
+        // Update taker position & realized PnL.
+        let t_pos: blood_margin.Position = v.positions.lookup(trader_id) ?? fail Error.InvariantViolation
+        let (t_new_pos, t_rpnl) = apply_fill_to_position(t_pos, taker_margin_side, f.qty, f.price_ticks)?
+        v.positions.insert(trader_id, t_new_pos)
+
+        let t_avail: u64 = running_avail.lookup(trader_id) ?? 0
+        t_avail = queue_trader_pnl(mut v.clock, t_avail, trader.ids.quote_account_id, t_rpnl, mut batch)?
+        t_avail = queue_trader_debit(
+            mut v.clock,
+            t_avail,
+            trader.ids.quote_account_id,
+            blood_ledger.U128.from_u64(PERP_FEE_VAULT_ID),
+            taker_fee,
+            PERP_TX_FEE,
+            mut batch,
+        )?
+        running_avail.insert(trader_id, t_avail)
+
+        // Update maker position, realized PnL, fee, and resting order state.
+        let maker_ord: PerpActiveOrder = v.active_orders.lookup(f.maker_order_id) ?? fail Error.InvariantViolation
+        let maker_trader: PerpTrader = v.traders.lookup(maker_ord.trader_id) ?? fail Error.InvariantViolation
+        let m_pos: blood_margin.Position = v.positions.lookup(maker_ord.trader_id) ?? fail Error.InvariantViolation
+        let (m_new_pos, m_rpnl) = apply_fill_to_position(m_pos, maker_margin_side, f.qty, f.price_ticks)?
+        v.positions.insert(maker_ord.trader_id, m_new_pos)
+
+        let m_avail: u64 = running_avail.lookup(maker_ord.trader_id) ?? 0
+        m_avail = queue_trader_pnl(mut v.clock, m_avail, maker_trader.ids.quote_account_id, m_rpnl, mut batch)?
+        m_avail = queue_trader_debit(
+            mut v.clock,
+            m_avail,
+            maker_trader.ids.quote_account_id,
+            blood_ledger.U128.from_u64(PERP_FEE_VAULT_ID),
+            maker_fee,
+            PERP_TX_FEE,
+            mut batch,
+        )?
+        running_avail.insert(maker_ord.trader_id, m_avail)
+
+        let fill_exec_id: u64 = next_exec_id(mut v)?
+        let fill_px_dec: blood_sbe.Decimal64 = price_scaled_to_decimal64(f.price_ticks)?
+        taker_fill_entries.push(blood_sbe.FillEntry {
+            fill_px: fill_px_dec,
+            fill_qty: f.qty.to_u32(),
+            fill_exec_id,
+        })
+
+        let maker_cl_ord_id: str = maker_ord.cl_ord_id.clone()
+        let maker_order_id: u64 = maker_ord.order_id
+        let maker_side: blood_sbe.Side = maker_ord.side
+        let m_new_rem: u64 = maker_ord.remaining_qty.checked_sub(f.qty) catch { _ => fail Error.InvariantViolation }
+        let m_new_cum: u64 = maker_ord.cum_qty.checked_add(f.qty) catch { _ => fail Error.Overflow }
+        let m_status: blood_sbe.OrdStatus = if m_new_rem == 0 {
+            let _ = v.active_orders.remove(maker_order_id)
+            blood_sbe.OrdStatus.Filled
+        } else {
+            v.active_orders.insert(maker_order_id, PerpActiveOrder {
+                remaining_qty: m_new_rem,
+                cum_qty: m_new_cum,
+                ..maker_ord
+            })
+            blood_sbe.OrdStatus.PartiallyFilled
+        }
+        emit_exec_report(mut v, move blood_sbe.ExecutionReportSbe {
+            order_id: maker_order_id,
+            exec_id: next_exec_id(mut v)?,
+            cl_ord_id: maker_cl_ord_id,
+            security_id: nos.security_id,
+            side: maker_side,
+            exec_type: blood_sbe.ExecType.Trade,
+            ord_status: m_status,
+            last_qty: f.qty.to_u32(),
+            leaves_qty: m_new_rem.to_u32(),
+            cum_qty: m_new_cum.to_u32(),
+            last_px: .Some(fill_px_dec),
+            transact_time_ns: timestamp_ns,
+            fills: [blood_sbe.FillEntry {
+                fill_px: fill_px_dec,
+                fill_qty: f.qty.to_u32(),
+                fill_exec_id,
+            }],
+            reject_reason: "",
+        }, mut reports)?
+    }
+
+    post_atomic_ledger_batch(mut v.ledger, batch)?
+    sync_cached_wallets(mut v)?
+
+    if rested_qty != 0 {
+        v.active_orders.insert(oid, PerpActiveOrder {
+            order_id: oid,
+            trader_id,
+            cl_ord_id: nos.cl_ord_id.clone(),
+            side: nos.side,
+            orig_qty: qty_u64,
+            remaining_qty: rested_qty,
+            cum_qty: total_filled_qty,
+            price: limit_px,
+        })
+    }
+
+    let taker_exec_type: blood_sbe.ExecType = if total_filled_qty != 0 {
+        blood_sbe.ExecType.Trade
+    } else if rested_qty != 0 {
+        blood_sbe.ExecType.New
+    } else {
+        blood_sbe.ExecType.Canceled
+    }
+    let taker_status: blood_sbe.OrdStatus = if total_filled_qty == qty_u64 {
+        blood_sbe.OrdStatus.Filled
+    } else if rested_qty != 0 && total_filled_qty != 0 {
+        blood_sbe.OrdStatus.PartiallyFilled
+    } else if rested_qty != 0 {
+        blood_sbe.OrdStatus.New
+    } else {
+        blood_sbe.OrdStatus.Canceled
+    }
+    let last_px_opt: Option<blood_sbe.Decimal64> = if last_fill_px != 0 {
+        .Some(price_scaled_to_decimal64(last_fill_px)?)
+    } else {
+        .None
+    }
+    emit_exec_report(mut v, move blood_sbe.ExecutionReportSbe {
+        order_id: oid,
+        exec_id: next_exec_id(mut v)?,
+        cl_ord_id: nos.cl_ord_id.clone(),
+        security_id: nos.security_id,
+        side: nos.side,
+        exec_type: taker_exec_type,
+        ord_status: taker_status,
+        last_qty: total_filled_qty.to_u32(),
+        leaves_qty: rested_qty.to_u32(),
+        cum_qty: total_filled_qty.to_u32(),
+        last_px: last_px_opt,
+        transact_time_ns: timestamp_ns,
+        fills: taker_fill_entries,
+        reject_reason: "",
+    }, mut reports)?
+
+    let md_refresh: Vec<u8> = emit_md_refresh(mut v, timestamp_ns)?
+    PerpStepOutput {
+        seq_num,
+        exec_reports: reports,
+        md_refresh,
+        fill_count: fills.len(),
+        total_filled_qty,
+        funding_settlement: .None,
+        liquidated_traders: [],
+        rejected: false,
+    }
+}
+
+priv fn PerpVenue.handle_cancel(
+    mut v: PerpVenue,
+    order_id: u64,
+    timestamp_ns: u64,
+    seq_num: u64,
+) -> PerpStepOutput fails { Error } {
+    let reports: Vec<Vec<u8>> = []
+    let ord: PerpActiveOrder = v.active_orders.lookup(order_id) ?? fail Error.OrderNotFound
+    let _ = v.book.cancel_order(order_id) catch { e => fail Error.BookError(e) }
+    let _ = v.active_orders.remove(order_id)
+    emit_exec_report(mut v, move blood_sbe.ExecutionReportSbe {
+        order_id: ord.order_id,
+        exec_id: next_exec_id(mut v)?,
+        cl_ord_id: ord.cl_ord_id.clone(),
+        security_id: v.config.market_spec.market_id.to_i32(),
+        side: ord.side,
+        exec_type: blood_sbe.ExecType.Canceled,
+        ord_status: blood_sbe.OrdStatus.Canceled,
+        last_qty: 0u32,
+        leaves_qty: 0u32,
+        cum_qty: ord.cum_qty.to_u32(),
+        last_px: .None,
+        transact_time_ns: timestamp_ns,
+        fills: [],
+        reject_reason: "",
+    }, mut reports)?
+    let md_refresh: Vec<u8> = emit_md_refresh(mut v, timestamp_ns)?
+    PerpStepOutput {
+        seq_num,
+        exec_reports: reports,
+        md_refresh,
+        fill_count: 0,
+        total_filled_qty: 0,
+        funding_settlement: .None,
+        liquidated_traders: [],
+        rejected: false,
+    }
+}
+
+priv fn PerpVenue.handle_settle_funding(
+    mut v: PerpVenue,
+    funding_rate_scaled: i64,
+    timestamp_ns: u64,
+    seq_num: u64,
+) -> PerpStepOutput fails { Error } {
+    let _ = timestamp_ns
+    // Collect all open positions (registered traders in deterministic ascending order + insurance backstop).
+    let participants: Vec<u64> = []
+    let open_positions: Vec<blood_margin.Position> = []
+    for i in 0..v.trader_ids_ordered.len() {
+        let tid: u64 = v.trader_ids_ordered[i]
+        let pos: blood_margin.Position = v.positions.lookup(tid) ?? fail Error.InvariantViolation
+        if pos.qty != 0 {
+            participants.push(tid)
+            open_positions.push(pos)
+        }
+    }
+    if v.backstop_position.qty != 0 {
+        participants.push(0)
+        open_positions.push(v.backstop_position)
+    }
+
+    let settlement: blood_margin.FundingSettlement = blood_margin.settle_funding(
+        open_positions,
+        v.mark_price,
+        funding_rate_scaled,
+    ) catch { e => fail Error.MarginError(e) }
+
+    // Verify exact zero-sum conservation: sum(cashflows) + protocol_dust == 0.
+    let cf_sum: i64 = 0i64
+    for i in 0..settlement.cashflows.len() {
+        cf_sum = cf_sum.checked_add(settlement.cashflows[i].cashflow) catch { _ => fail Error.Overflow }
+    }
+    let zero_check: i64 = cf_sum.checked_add(settlement.protocol_dust) catch { _ => fail Error.Overflow }
+    if zero_check != 0i64 {
+        fail Error.InvariantViolation
+    }
+
+    let batch: Vec<blood_ledger.Transfer> = []
+    for i in 0..settlement.cashflows.len() {
+        let cf: i64 = settlement.cashflows[i].cashflow
+        if cf == 0i64 {
+            continue
+        }
+        let pid: u64 = participants[i]
+        if pid == 0 {
+            // Backstop position settles directly against Insurance Fund.
+            queue_system_signed_transfer(
+                mut v.clock,
+                cf,
+                blood_ledger.U128.from_u64(PERP_FUNDING_POOL_ID),
+                blood_ledger.U128.from_u64(PERP_INSURANCE_FUND_ID),
+                PERP_TX_FUNDING,
+                mut batch,
+            )?
+        } else {
+            let trader: PerpTrader = v.traders.lookup(pid) ?? fail Error.InvariantViolation
+            if cf > 0i64 {
+                batch.push(blood_ledger.Transfer.new(
+                    v.clock.next_transfer_id()?,
+                    blood_ledger.U128.from_u64(PERP_FUNDING_POOL_ID),
+                    trader.ids.quote_account_id,
+                    blood_ledger.U128.from_u64(cf.to_u64()),
+                    PERP_LEDGER_USD,
+                    PERP_TX_FUNDING,
+                    v.clock.next_ledger_ts()?,
+                ))
+            } else {
+                let bal: i64 = v.wallet_balance(pid)?
+                let _ = queue_trader_debit(
+                    mut v.clock,
+                    clamp_nonneg_i64(bal),
+                    trader.ids.quote_account_id,
+                    blood_ledger.U128.from_u64(PERP_FUNDING_POOL_ID),
+                    cf.unsigned_abs(),
+                    PERP_TX_FUNDING,
+                    mut batch,
+                )?
+            }
+        }
+    }
+
+    queue_system_signed_transfer(
+        mut v.clock,
+        settlement.protocol_dust,
+        blood_ledger.U128.from_u64(PERP_FUNDING_POOL_ID),
+        blood_ledger.U128.from_u64(PERP_DUST_VAULT_ID),
+        PERP_TX_DUST,
+        mut batch,
+    )?
+
+    post_atomic_ledger_batch(mut v.ledger, batch)?
+    sync_cached_wallets(mut v)?
+
+    PerpStepOutput {
+        seq_num,
+        exec_reports: [],
+        md_refresh: [],
+        fill_count: 0,
+        total_filled_qty: 0,
+        funding_settlement: .Some(settlement),
+        liquidated_traders: [],
+        rejected: false,
+    }
+}
+
+priv fn PerpVenue.handle_sweep_liquidations(
+    mut v: PerpVenue,
+    timestamp_ns: u64,
+    seq_num: u64,
+) -> PerpStepOutput fails { Error } {
+    let liquidated: Vec<u64> = []
+    let reports: Vec<Vec<u8>> = []
+    let book_changed: bool = false
+    let batch: Vec<blood_ledger.Transfer> = []
+
+    for i in 0..v.trader_ids_ordered.len() {
+        let tid: u64 = v.trader_ids_ordered[i]
+        let pos: blood_margin.Position = v.positions.lookup(tid) ?? fail Error.InvariantViolation
+        if pos.qty == 0 {
+            continue
+        }
+        let summary: blood_margin.CrossAccountSummary = v.trader_health(tid)?
+        let needs_liq: bool = summary.health_status == blood_margin.AccountHealth.Liquidatable
+            || summary.health_status == blood_margin.AccountHealth.Bankrupt
+        if !needs_liq {
+            continue
+        }
+        let trader: PerpTrader = v.traders.lookup(tid) ?? fail Error.InvariantViolation
+
+        // 1. Cancel any open resting orders owned by the liquidated trader.
+        let oids: [u64] = v.active_orders.keys_view()
+        let to_cancel: Vec<u64> = []
+        for k in 0..oids.len() {
+            if v.active_orders.lookup(oids[k]) is .Some(ord) {
+                if ord.trader_id == tid {
+                    to_cancel.push(ord.order_id)
+                }
+            }
+        }
+        to_cancel.sort()
+        for k in 0..to_cancel.len() {
+            let cid: u64 = to_cancel[k]
+            if v.active_orders.lookup(cid) is .Some(ord) {
+                let _ = v.book.cancel_order(cid) catch { e => fail Error.BookError(e) }
+                let _ = v.active_orders.remove(cid)
+                book_changed = true
+                emit_exec_report(mut v, move blood_sbe.ExecutionReportSbe {
+                    order_id: ord.order_id,
+                    exec_id: next_exec_id(mut v)?,
+                    cl_ord_id: ord.cl_ord_id.clone(),
+                    security_id: v.config.market_spec.market_id.to_i32(),
+                    side: ord.side,
+                    exec_type: blood_sbe.ExecType.Canceled,
+                    ord_status: blood_sbe.OrdStatus.Canceled,
+                    last_qty: 0u32,
+                    leaves_qty: 0u32,
+                    cum_qty: ord.cum_qty.to_u32(),
+                    last_px: .None,
+                    transact_time_ns: timestamp_ns,
+                    fills: [],
+                    reject_reason: "LIQUIDATED",
+                }, mut reports)?
+            }
+        }
+
+        // 2. Close trader position at mark_price and transfer PnL + liquidation fee to Insurance Fund.
+        let close_side: blood_margin.PositionSide = if pos.side == blood_margin.PositionSide.Long {
+            blood_margin.PositionSide.Short
+        } else {
+            blood_margin.PositionSide.Long
+        }
+        let (closed_pos, rpnl) = apply_fill_to_position(pos, close_side, pos.qty, v.mark_price)?
+        v.positions.insert(tid, closed_pos)
+
+        let bal_i64: i64 = v.wallet_balance(tid)?
+        let avail: u64 = queue_trader_pnl(
+            mut v.clock,
+            clamp_nonneg_i64(bal_i64),
+            trader.ids.quote_account_id,
+            rpnl,
+            mut batch,
+        )?
+
+        // Sweep liquidation penalty (capped at remaining wallet balance) into Insurance Fund.
+        let notional: u64 = blood_margin.position_notional(pos.qty, v.mark_price) catch {
+            e => fail Error.MarginError(e)
+        }
+        let liq_fee: u64 = blood_margin.mul_div_ceil_u64(
+            notional,
+            v.config.liquidation_fee_bps.to_u64(),
+            blood_margin.BPS_SCALE,
+        ) catch { e => fail Error.MarginError(e) }
+        let penalty: u64 = std.num.min(avail, liq_fee)
+        if penalty != 0 {
+            batch.push(blood_ledger.Transfer.new(
+                v.clock.next_transfer_id()?,
+                trader.ids.quote_account_id,
+                blood_ledger.U128.from_u64(PERP_INSURANCE_FUND_ID),
+                blood_ledger.U128.from_u64(penalty),
+                PERP_LEDGER_USD,
+                PERP_TX_LIQUIDATION,
+                v.clock.next_ledger_ts()?,
+            ))
+        }
+
+        // 3. Insurance backstop assumes the liquidated side & qty at mark_price to preserve balanced OI.
+        let (next_bs, bs_rpnl) = apply_fill_to_position(v.backstop_position, pos.side, pos.qty, v.mark_price)?
+        v.backstop_position = next_bs
+        queue_system_signed_transfer(
+            mut v.clock,
+            bs_rpnl,
+            blood_ledger.U128.from_u64(PERP_PNL_CLEARING_ID),
+            blood_ledger.U128.from_u64(PERP_INSURANCE_FUND_ID),
+            PERP_TX_LIQUIDATION,
+            mut batch,
+        )?
+
+        liquidated.push(tid)
+    }
+
+    post_atomic_ledger_batch(mut v.ledger, batch)?
+    sync_cached_wallets(mut v)?
+
+    let md_refresh: Vec<u8> = if book_changed {
+        emit_md_refresh(mut v, timestamp_ns)?
+    } else {
+        []
+    }
+    PerpStepOutput {
+        seq_num,
+        exec_reports: reports,
+        md_refresh,
+        fill_count: 0,
+        total_filled_qty: 0,
+        funding_settlement: .None,
+        liquidated_traders: liquidated,
+        rejected: false,
+    }
+}
+
+/// Verifies all Perpetual Futures runtime invariants:
+/// 1. `blood_orderbook.OrderBook.verify_invariants()`
+/// 2. `blood_ledger.Ledger.verify_invariants()` (192-bit `WideSum` conservation)
+/// 3. Exact zero net balance on `PERP_FUNDING_POOL_ID` (`credits_posted == debits_posted`)
+/// 4. Exact long-vs-short open-interest balance (`sum(long_qty) == sum(short_qty)`)
+/// 5. Exact wallet-balance parity between `blood_ledger` and `PerpVenue` for every trader
+/// 6. Strict wire decodability of every emitted FIX SBE `ExecutionReportSbe` and `MDIncrementalRefreshBook`
+pub fn PerpVenue.verify_invariants(v: PerpVenue) -> PerpInvariants fails { Error } {
+    let book_inv: blood_orderbook.BookInvariants = v.book.verify_invariants() catch {
+        e => fail Error.BookError(e)
+    }
+    let ledger_inv: Vec<blood_ledger.LedgerConservation> = v.ledger.verify_invariants() catch {
+        e => fail Error.LedgerError(e)
+    }
+
+    // Funding pool must always net to zero after every settlement.
+    let fpool: blood_ledger.Account = v.ledger.get_account(blood_ledger.U128.from_u64(PERP_FUNDING_POOL_ID))
+        ?? fail Error.InvariantViolation
+    if fpool.credits_posted != fpool.debits_posted {
+        fail Error.InvariantViolation
+    }
+
+    // Open-interest conservation (`sum(long_qty) == sum(short_qty)`) + exact wallet parity.
+    let total_long: u64 = 0
+    let total_short: u64 = 0
+    for i in 0..v.trader_ids_ordered.len() {
+        let tid: u64 = v.trader_ids_ordered[i]
+        let pos: blood_margin.Position = v.positions.lookup(tid) ?? fail Error.InvariantViolation
+        if pos.qty != 0 {
+            if pos.side == blood_margin.PositionSide.Long {
+                total_long = total_long.checked_add(pos.qty) catch { _ => fail Error.Overflow }
+            } else {
+                total_short = total_short.checked_add(pos.qty) catch { _ => fail Error.Overflow }
+            }
+        }
+        let ledger_bal: i64 = v.wallet_balance(tid)?
+        let cached_bal: i64 = v.cached_wallets.lookup(tid) ?? fail Error.InvariantViolation
+        if ledger_bal != cached_bal {
+            fail Error.InvariantViolation
+        }
+    }
+    if v.backstop_position.qty != 0 {
+        if v.backstop_position.side == blood_margin.PositionSide.Long {
+            total_long = total_long.checked_add(v.backstop_position.qty) catch { _ => fail Error.Overflow }
+        } else {
+            total_short = total_short.checked_add(v.backstop_position.qty) catch { _ => fail Error.Overflow }
+        }
+    }
+    if total_long != total_short {
+        fail Error.InvariantViolation
+    }
+
+    // Verify active resting orders match OrderBook 1-to-1.
+    let oids: [u64] = v.active_orders.keys_view()
+    if oids.len() != book_inv.resting_orders {
+        fail Error.InvariantViolation
+    }
+    for i in 0..oids.len() {
+        let ord: PerpActiveOrder = v.active_orders.lookup(oids[i]) ?? fail Error.InvariantViolation
+        let bo: blood_orderbook.RestingOrder = v.book.lookup_order(ord.order_id) ?? fail Error.InvariantViolation
+        if bo.remaining_qty != ord.remaining_qty || bo.price_ticks != ord.price {
+            fail Error.InvariantViolation
+        }
+    }
+
+    // Verify every emitted FIX SBE frame decodes cleanly in strict mode.
+    for i in 0..v.emitted_sbe.len() {
+        let _ = blood_sbe.decode_sbe_message(v.emitted_sbe[i]) catch { _ => fail Error.WireDecodeFailed }
+    }
+
+    let ins_acct: blood_ledger.Account = v.ledger.get_account(blood_ledger.U128.from_u64(PERP_INSURANCE_FUND_ID))
+        ?? fail Error.InvariantViolation
+    let fee_acct: blood_ledger.Account = v.ledger.get_account(blood_ledger.U128.from_u64(PERP_FEE_VAULT_ID))
+        ?? fail Error.InvariantViolation
+    let dust_acct: blood_ledger.Account = v.ledger.get_account(blood_ledger.U128.from_u64(PERP_DUST_VAULT_ID))
+        ?? fail Error.InvariantViolation
+    let ins_bal: i64 = account_net_credit_i64(ins_acct)?
+    let dust_bal: i64 = account_net_credit_i64(dust_acct)?
+
+    PerpInvariants {
+        book: book_inv,
+        ledger: ledger_inv,
+        total_long_oi: total_long,
+        total_short_oi: total_short,
+        insurance_fund_balance: ins_bal,
+        fee_vault_balance: fee_acct.credits_posted.lo,
+        dust_vault_balance: dust_bal,
+        sbe_frames_verified: v.emitted_sbe.len(),
+    }
+}

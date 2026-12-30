@@ -1,0 +1,1394 @@
+namespace blood_exchange
+
+/// Ledger IDs and system account IDs for `CashVenue`.
+pub const CASH_LEDGER_QUOTE: u32 = 1u32
+pub const CASH_LEDGER_BASE: u32 = 2u32
+
+priv const CASH_CODE_TREASURY: u16 = 1u16
+priv const CASH_CODE_ESCROW: u16 = 2u16
+priv const CASH_CODE_TRADER: u16 = 10u16
+priv const CASH_TX_DEPOSIT: u16 = 100u16
+priv const CASH_TX_HOLD: u16 = 101u16
+priv const CASH_TX_SETTLE: u16 = 102u16
+
+priv const CASH_TREASURY_QUOTE_ID: u64 = 1
+priv const CASH_TREASURY_BASE_ID: u64 = 2
+priv const CASH_ESCROW_QUOTE_ID: u64 = 3
+priv const CASH_ESCROW_BASE_ID: u64 = 4
+
+/// OUCH 5.0 reject reason codes emitted by `CashVenue`.
+pub const OUCH_REJECT_RISK_LIMIT: u16 = 1001u16
+pub const OUCH_REJECT_INSUFFICIENT_FUNDS: u16 = 1002u16
+pub const OUCH_REJECT_INVALID_ORDER: u16 = 1003u16
+pub const OUCH_REJECT_SYMBOL_MISMATCH: u16 = 1004u16
+pub const OUCH_REJECT_DUPLICATE_REF: u16 = 1005u16
+pub const OUCH_REJECT_UNKNOWN_ORDER: u16 = 1006u16
+
+/// Configuration for a single-symbol Cash Equities / Spot venue (`CashVenue`).
+@derive(Eq, Show)
+pub struct CashVenueConfig {
+    pub symbol: str
+    pub stock_locate: u16
+    pub itch_session: str
+    pub risk_policy: blood_risk.RiskPolicy
+}
+
+/// Genesis trader registration record preserved for deterministic genesis replay.
+@derive(Eq, Show)
+pub struct CashTraderGenesis {
+    pub trader_id: u64
+    pub country: str
+    pub initial_quote_deposit: u64
+    pub initial_base_deposit: u64
+}
+
+/// Single deterministic input event applied to `CashVenue`.
+@derive(Eq, Show)
+pub struct CashEvent {
+    pub trader_id: u64
+    pub now_secs: u64
+    pub timestamp_ns: u64
+    pub raw_ouch_frame: Vec<u8>
+}
+
+/// Outbound OUCH 5.0 message tagged with its destination trader.
+@derive(Eq, Show)
+pub struct RoutedOuchFrame {
+    pub trader_id: u64
+    pub raw_frame: Vec<u8>
+}
+
+/// Complete deterministic output emitted by one `CashVenue.process_event` step.
+@derive(Eq, Show)
+pub struct CashStepOutput {
+    pub seq_num: u64
+    pub ouch_outbound: Vec<RoutedOuchFrame>
+    pub itch_frames: Vec<Vec<u8>>
+    pub moldudp64_packet: Vec<u8>
+    pub fill_count: u64
+    pub total_filled_shares: u64
+    pub rejected: bool
+}
+
+/// Verified runtime invariant summary returned by `CashVenue.verify_invariants`.
+@derive(Eq, Show)
+pub struct CashInvariants {
+    pub book: blood_orderbook.BookInvariants
+    pub ledger: Vec<blood_ledger.LedgerConservation>
+    pub resting_cash_commitment: blood_ledger.U128
+    pub resting_base_commitment: blood_ledger.U128
+    pub escrow_cash_pending: blood_ledger.U128
+    pub escrow_base_pending: blood_ledger.U128
+    pub ouch_frames_verified: u64
+    pub itch_packets_verified: u64
+}
+
+priv struct CashTrader {
+    ids: TraderAccountIds
+    country: str
+}
+
+priv struct CashActiveOrder {
+    order_id: u64
+    trader_id: u64
+    user_ref_num: u32
+    side: blood_ouch.Side
+    limit_price: u64
+    remaining_qty: u64
+    visible: bool
+    display: blood_ouch.Display
+    capacity: blood_ouch.Capacity
+    iso: blood_ouch.IsoEligibility
+    cross_type: blood_ouch.CrossType
+    tif: blood_ouch.TimeInForce
+    cl_ord_id: str
+    pending_id: blood_ledger.U128
+    held_amount: blood_ledger.U128
+}
+
+/// Cash Equities / Spot reference venue composing:
+/// - `blood_ouch` (OUCH 5.0 binary inbound/outbound order entry)
+/// - `blood_risk` (pre-trade velocity & signed net-exposure guard)
+/// - `blood_ledger` (double-entry 2-phase `PENDING` / `POST_PENDING` / `VOID_PENDING` settlement)
+/// - `blood_orderbook` (deterministic price-time CLOB)
+/// - `blood_itch` (ITCH 5.0 binary market data + `MoldUDP64` framing)
+///
+/// Zero production `needs {}` host services; zero IEEE-754 floats.
+pub struct CashVenue {
+    priv config: CashVenueConfig
+    priv clock: SequenceClock
+    priv itch_seq: u64
+    priv book: blood_orderbook.OrderBook
+    priv ledger: blood_ledger.Ledger
+    priv risk: blood_risk.RiskEngine
+    priv idempotency: IdempotencyTable
+    priv traders: Map<u64, CashTrader>
+    priv genesis_traders: Vec<CashTraderGenesis>
+    priv event_log: Vec<CashEvent>
+    priv active_orders: Map<u64, CashActiveOrder>
+    priv user_ref_to_order: Map<u64, u64>
+    priv wire_hasher: FnvHasher
+    priv emitted_ouch: Vec<Vec<u8>>
+    priv emitted_mold: Vec<Vec<u8>>
+}
+
+priv fn pack_trader_ref(trader_id: u64, user_ref_num: u32) -> u64 {
+    (trader_id << 32) | user_ref_num.to_u64()
+}
+
+priv fn trader_quote_acct_id(trader_id: u64) -> blood_ledger.U128 {
+    blood_ledger.U128.from_u64(10_000 + trader_id * 2)
+}
+
+priv fn trader_base_acct_id(trader_id: u64) -> blood_ledger.U128 {
+    blood_ledger.U128.from_u64(10_000 + trader_id * 2 + 1)
+}
+
+priv fn clone_risk_policy(p: blood_risk.RiskPolicy) -> blood_risk.RiskPolicy {
+    let windows: Vec<blood_risk.VelocityWindow> = Vec.with_capacity(p.windows.len())
+    for i in 0..p.windows.len() {
+        windows.push(p.windows[i])
+    }
+    let blocked_accounts: Vec<u64> = Vec.with_capacity(p.blocked_accounts.len())
+    for i in 0..p.blocked_accounts.len() {
+        blocked_accounts.push(p.blocked_accounts[i])
+    }
+    let blocked_countries: Vec<str> = Vec.with_capacity(p.blocked_countries.len())
+    for i in 0..p.blocked_countries.len() {
+        blocked_countries.push(p.blocked_countries[i].clone())
+    }
+    let allowed_currencies: Vec<str> = Vec.with_capacity(p.allowed_currencies.len())
+    for i in 0..p.allowed_currencies.len() {
+        allowed_currencies.push(p.allowed_currencies[i].clone())
+    }
+    blood_risk.RiskPolicy {
+        min_amount_minor: p.min_amount_minor,
+        max_amount_minor: p.max_amount_minor,
+        max_net_exposure_minor: p.max_net_exposure_minor,
+        windows,
+        blocked_accounts,
+        blocked_countries,
+        allowed_currencies,
+    }
+}
+
+priv fn clone_cash_config(cfg: CashVenueConfig) -> CashVenueConfig {
+    CashVenueConfig {
+        symbol: cfg.symbol.clone(),
+        stock_locate: cfg.stock_locate,
+        itch_session: cfg.itch_session.clone(),
+        risk_policy: clone_risk_policy(cfg.risk_policy),
+    }
+}
+
+/// Creates a brand-new `CashVenue` from genesis with initialized Treasury and Escrow accounts
+/// across quote (`LEDGER 1`) and base-asset (`LEDGER 2`) ledgers.
+pub fn CashVenue.new(config: CashVenueConfig) -> CashVenue fails { Error } {
+    if config.symbol.is_empty() || config.symbol.len() > 8 || config.stock_locate == 0u16 {
+        fail Error.InvalidConfig
+    }
+    if config.itch_session.is_empty() || config.itch_session.len() > 10 {
+        fail Error.InvalidConfig
+    }
+    let risk: blood_risk.RiskEngine = blood_risk.RiskEngine.new(clone_risk_policy(config.risk_policy)) catch {
+        _ => fail Error.RiskConfigError
+    }
+    let clock: SequenceClock = SequenceClock.new()
+    let ledger: blood_ledger.Ledger = blood_ledger.Ledger.new()
+
+    // Create Treasury & Escrow accounts on both quote and base ledgers.
+    let sys_accounts: Vec<blood_ledger.Account> = [
+        blood_ledger.Account.new(
+            blood_ledger.U128.from_u64(CASH_TREASURY_QUOTE_ID),
+            CASH_LEDGER_QUOTE,
+            CASH_CODE_TREASURY,
+            blood_ledger.AccountFlags.none(),
+            clock.next_ledger_ts()?,
+        ),
+        blood_ledger.Account.new(
+            blood_ledger.U128.from_u64(CASH_TREASURY_BASE_ID),
+            CASH_LEDGER_BASE,
+            CASH_CODE_TREASURY,
+            blood_ledger.AccountFlags.none(),
+            clock.next_ledger_ts()?,
+        ),
+        blood_ledger.Account.new(
+            blood_ledger.U128.from_u64(CASH_ESCROW_QUOTE_ID),
+            CASH_LEDGER_QUOTE,
+            CASH_CODE_ESCROW,
+            blood_ledger.AccountFlags.from_bits(blood_ledger.ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS),
+            clock.next_ledger_ts()?,
+        ),
+        blood_ledger.Account.new(
+            blood_ledger.U128.from_u64(CASH_ESCROW_BASE_ID),
+            CASH_LEDGER_BASE,
+            CASH_CODE_ESCROW,
+            blood_ledger.AccountFlags.from_bits(blood_ledger.ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS),
+            clock.next_ledger_ts()?,
+        ),
+    ]
+    for i in 0..sys_accounts.len() {
+        ledger.create_account(sys_accounts[i]) catch { e => fail Error.LedgerError(e) }
+    }
+
+    CashVenue {
+        config: clone_cash_config(config),
+        clock,
+        itch_seq: 1,
+        book: blood_orderbook.OrderBook.new(),
+        ledger,
+        risk,
+        idempotency: IdempotencyTable.new(),
+        traders: Map.new(),
+        genesis_traders: Vec.new(),
+        event_log: Vec.new(),
+        active_orders: Map.new(),
+        user_ref_to_order: Map.new(),
+        wire_hasher: FnvHasher.new(),
+        emitted_ouch: Vec.new(),
+        emitted_mold: Vec.new(),
+    }
+}
+
+/// Registers a trader with quote-cash and base-asset accounts guarded by
+/// `ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS` and funds initial deposits from Treasury.
+pub fn CashVenue.register_trader(
+    mut v: CashVenue,
+    trader_id: u64,
+    country: str,
+    initial_quote_deposit: u64,
+    initial_base_deposit: u64,
+) -> TraderAccountIds fails { Error } {
+    if trader_id == 0 || trader_id > 0xFFFF_FFFFu64 {
+        fail Error.InvalidConfig
+    }
+    if !blood_risk.is_valid_country_code(country) {
+        fail Error.InvalidConfig
+    }
+    if v.traders.lookup(trader_id).is_some() {
+        fail Error.DuplicateTrader
+    }
+    let q_id: blood_ledger.U128 = trader_quote_acct_id(trader_id)
+    let b_id: blood_ledger.U128 = trader_base_acct_id(trader_id)
+    let guarded: blood_ledger.AccountFlags = blood_ledger.AccountFlags.from_bits(
+        blood_ledger.ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS,
+    )
+    let ts_q: u64 = v.clock.next_ledger_ts()?
+    v.ledger.create_account(blood_ledger.Account.new(
+        q_id,
+        CASH_LEDGER_QUOTE,
+        CASH_CODE_TRADER,
+        guarded,
+        ts_q,
+    )) catch { e => fail Error.LedgerError(e) }
+    let ts_b: u64 = v.clock.next_ledger_ts()?
+    v.ledger.create_account(blood_ledger.Account.new(
+        b_id,
+        CASH_LEDGER_BASE,
+        CASH_CODE_TRADER,
+        guarded,
+        ts_b,
+    )) catch { e => fail Error.LedgerError(e) }
+
+    if initial_quote_deposit != 0 {
+        let dep_q: blood_ledger.Transfer = blood_ledger.Transfer.new(
+            v.clock.next_transfer_id()?,
+            blood_ledger.U128.from_u64(CASH_TREASURY_QUOTE_ID),
+            q_id,
+            blood_ledger.U128.from_u64(initial_quote_deposit),
+            CASH_LEDGER_QUOTE,
+            CASH_TX_DEPOSIT,
+            v.clock.next_ledger_ts()?,
+        )
+        v.ledger.post_transfer(dep_q) catch { e => fail Error.LedgerError(e) }
+    }
+    if initial_base_deposit != 0 {
+        let dep_b: blood_ledger.Transfer = blood_ledger.Transfer.new(
+            v.clock.next_transfer_id()?,
+            blood_ledger.U128.from_u64(CASH_TREASURY_BASE_ID),
+            b_id,
+            blood_ledger.U128.from_u64(initial_base_deposit),
+            CASH_LEDGER_BASE,
+            CASH_TX_DEPOSIT,
+            v.clock.next_ledger_ts()?,
+        )
+        v.ledger.post_transfer(dep_b) catch { e => fail Error.LedgerError(e) }
+    }
+
+    let ids: TraderAccountIds = TraderAccountIds {
+        trader_id,
+        quote_account_id: q_id,
+        base_account_id: b_id,
+    }
+    v.traders.insert(trader_id, CashTrader {
+        ids,
+        country: country.clone(),
+    })
+    v.genesis_traders.push(CashTraderGenesis {
+        trader_id,
+        country: country.clone(),
+        initial_quote_deposit,
+        initial_base_deposit,
+    })
+    ids
+}
+
+/// Returns a trader's current quote-cash ledger account.
+pub fn CashVenue.trader_quote_account(v: CashVenue, trader_id: u64) -> blood_ledger.Account fails { Error } {
+    let trader: CashTrader = v.traders.lookup(trader_id) ?? fail Error.UnknownTrader
+    v.ledger.get_account(trader.ids.quote_account_id) ?? fail Error.InvariantViolation
+}
+
+/// Returns a trader's current base-asset ledger account.
+pub fn CashVenue.trader_base_account(v: CashVenue, trader_id: u64) -> blood_ledger.Account fails { Error } {
+    let trader: CashTrader = v.traders.lookup(trader_id) ?? fail Error.UnknownTrader
+    v.ledger.get_account(trader.ids.base_account_id) ?? fail Error.InvariantViolation
+}
+
+/// Returns the current L2 order-book snapshot.
+pub fn CashVenue.l2_snapshot(v: CashVenue, depth: u64) -> blood_orderbook.L2Snapshot {
+    v.book.l2_snapshot(depth)
+}
+
+/// Returns a cloned copy of the venue configuration (used by genesis replay).
+pub fn CashVenue.config(v: CashVenue) -> CashVenueConfig {
+    clone_cash_config(v.config)
+}
+
+/// Returns the recorded genesis trader deposits (used by genesis replay).
+pub fn CashVenue.genesis_traders(v: CashVenue) -> Vec<CashTraderGenesis> {
+    let out: Vec<CashTraderGenesis> = Vec.with_capacity(v.genesis_traders.len())
+    for i in 0..v.genesis_traders.len() {
+        let g: CashTraderGenesis = v.genesis_traders[i]
+        out.push(CashTraderGenesis {
+            trader_id: g.trader_id,
+            country: g.country.clone(),
+            initial_quote_deposit: g.initial_quote_deposit,
+            initial_base_deposit: g.initial_base_deposit,
+        })
+    }
+    out
+}
+
+/// Returns the recorded input event stream (used by genesis replay).
+pub fn CashVenue.event_log(v: CashVenue) -> Vec<CashEvent> {
+    let out: Vec<CashEvent> = Vec.with_capacity(v.event_log.len())
+    for i in 0..v.event_log.len() {
+        let ev: CashEvent = v.event_log[i]
+        out.push(CashEvent {
+            trader_id: ev.trader_id,
+            now_secs: ev.now_secs,
+            timestamp_ns: ev.timestamp_ns,
+            raw_ouch_frame: clone_bytes(ev.raw_ouch_frame),
+        })
+    }
+    out
+}
+
+/// Returns a sorted snapshot of all `blood_ledger` accounts.
+pub fn CashVenue.ledger_snapshot(v: CashVenue) -> Vec<blood_ledger.Account> {
+    v.ledger.snapshot_accounts()
+}
+
+/// Computes the canonical `VenueSnapshotHash` across book, ledger, resting commitments, and wire stream.
+pub fn CashVenue.snapshot_hash(v: CashVenue) -> VenueSnapshotHash {
+    let book_digest: u64 = hash_orderbook_state(v.book)
+    let ledger_digest: u64 = hash_ledger_state(v.ledger)
+    let pos_h: FnvHasher = FnvHasher.new()
+    let oids: [u64] = v.active_orders.keys_view()
+    let sorted_oids: Vec<u64> = Vec.with_capacity(oids.len())
+    for i in 0..oids.len() {
+        sorted_oids.push(oids[i])
+    }
+    sorted_oids.sort()
+    pos_h.write_u64(sorted_oids.len())
+    for i in 0..sorted_oids.len() {
+        if v.active_orders.lookup(sorted_oids[i]) is .Some(ord) {
+            pos_h.write_u64(ord.order_id)
+            pos_h.write_u64(ord.trader_id)
+            pos_h.write_u32(ord.user_ref_num)
+            pos_h.write_u64(ord.limit_price)
+            pos_h.write_u64(ord.remaining_qty)
+            pos_h.write_u128(ord.pending_id)
+            pos_h.write_u128(ord.held_amount)
+        }
+    }
+    build_venue_snapshot_hash(
+        VenueKind.CashEquities,
+        v.clock.seq_num,
+        book_digest,
+        ledger_digest,
+        pos_h.finish(),
+        v.wire_hasher.finish(),
+    )
+}
+
+priv fn ouch_side_is_buy(s: blood_ouch.Side) -> bool {
+    s is .Buy
+}
+
+priv fn map_ouch_side(s: blood_ouch.Side) -> blood_orderbook.Side {
+    match s {
+        .Buy => blood_orderbook.Side.Bid
+        .Sell | .SellShort | .SellShortExempt => blood_orderbook.Side.Ask
+    }
+}
+
+priv fn map_itch_side(s: blood_ouch.Side) -> blood_itch.Side {
+    match s {
+        .Buy => blood_itch.Side.Buy
+        .Sell | .SellShort | .SellShortExempt => blood_itch.Side.Sell
+    }
+}
+
+priv fn map_ouch_tif(tif: blood_ouch.TimeInForce, quantity: u32, appendages: [u8]) -> blood_orderbook.TimeInForce fails { Error } {
+    match tif {
+        .ImmediateOrCancel => {
+            if !appendages.is_empty() {
+                let parsed: Vec<blood_ouch.Appendage> = blood_ouch.parse_appendages(appendages) catch {
+                    _ => fail Error.WireDecodeFailed
+                }
+                for i in 0..parsed.len() {
+                    if parsed[i] is .MinQty(mq) {
+                        if mq == quantity {
+                            return blood_orderbook.TimeInForce.Fok
+                        }
+                    }
+                }
+            }
+            blood_orderbook.TimeInForce.Ioc
+        }
+        .Day | .Gtx | .Gtt | .AfterHours => blood_orderbook.TimeInForce.Gtc
+    }
+}
+
+priv fn make_pending_hold(
+    mut clock: SequenceClock,
+    debit_id: blood_ledger.U128,
+    credit_id: blood_ledger.U128,
+    amount: blood_ledger.U128,
+    ledger_id: u32,
+) -> blood_ledger.Transfer fails { Error } {
+    let tx: blood_ledger.Transfer = blood_ledger.Transfer.new(
+        clock.next_transfer_id()?,
+        debit_id,
+        credit_id,
+        amount,
+        ledger_id,
+        CASH_TX_HOLD,
+        clock.next_ledger_ts()?,
+    )
+    blood_ledger.Transfer {
+        flags: blood_ledger.TransferFlags.from_bits(blood_ledger.TRANSFER_FLAG_PENDING),
+        ..tx
+    }
+}
+
+priv fn make_post_pending(
+    mut clock: SequenceClock,
+    pending_id: blood_ledger.U128,
+    capture_amount: blood_ledger.U128,
+    ledger_id: u32,
+) -> blood_ledger.Transfer fails { Error } {
+    blood_ledger.Transfer {
+        id: clock.next_transfer_id()?,
+        debit_account_id: blood_ledger.U128_ZERO,
+        credit_account_id: blood_ledger.U128_ZERO,
+        amount: capture_amount,
+        pending_id,
+        ledger: ledger_id,
+        code: CASH_TX_HOLD,
+        flags: blood_ledger.TransferFlags.from_bits(blood_ledger.TRANSFER_FLAG_POST_PENDING),
+        timeout: 0,
+        timestamp: clock.next_ledger_ts()?,
+    }
+}
+
+priv fn make_void_pending(
+    mut clock: SequenceClock,
+    pending_id: blood_ledger.U128,
+    ledger_id: u32,
+) -> blood_ledger.Transfer fails { Error } {
+    blood_ledger.Transfer {
+        id: clock.next_transfer_id()?,
+        debit_account_id: blood_ledger.U128_ZERO,
+        credit_account_id: blood_ledger.U128_ZERO,
+        amount: blood_ledger.U128_ZERO,
+        pending_id,
+        ledger: ledger_id,
+        code: CASH_TX_HOLD,
+        flags: blood_ledger.TransferFlags.from_bits(blood_ledger.TRANSFER_FLAG_VOID_PENDING),
+        timeout: 0,
+        timestamp: clock.next_ledger_ts()?,
+    }
+}
+
+priv fn emit_ouch_frame(
+    mut v: CashVenue,
+    trader_id: u64,
+    msg: blood_ouch.OutboundMessage,
+    mut out: Vec<RoutedOuchFrame>,
+) fails { Error } {
+    let raw: Vec<u8> = blood_ouch.encode_outbound(msg) catch { _ => fail Error.WireEncodeFailed }
+    v.wire_hasher.write_u8(1u8)
+    v.wire_hasher.write_u64(trader_id)
+    v.wire_hasher.write_bytes(raw)
+    v.emitted_ouch.push(clone_bytes(raw))
+    out.push(RoutedOuchFrame { trader_id, raw_frame: raw })
+}
+
+priv fn finalize_cash_step(
+    mut v: CashVenue,
+    seq_num: u64,
+    move ouch_outbound: Vec<RoutedOuchFrame>,
+    itch_msgs: [blood_itch.ItchMessage],
+    fill_count: u64,
+    total_filled_shares: u64,
+    rejected: bool,
+) -> CashStepOutput fails { Error } {
+    let itch_frames: Vec<Vec<u8>> = Vec.with_capacity(itch_msgs.len())
+    for i in 0..itch_msgs.len() {
+        let raw_msg: Vec<u8> = blood_itch.encode_message(itch_msgs[i]) catch {
+            _ => fail Error.WireEncodeFailed
+        }
+        v.wire_hasher.write_u8(2u8)
+        v.wire_hasher.write_bytes(raw_msg)
+        itch_frames.push(raw_msg)
+    }
+    let mold_seq: u64 = v.itch_seq
+    let mold_pkt: Vec<u8> = blood_itch.encode_moldudp64_packet(
+        v.config.itch_session,
+        mold_seq,
+        itch_msgs,
+    ) catch { _ => fail Error.WireEncodeFailed }
+    if !itch_msgs.is_empty() {
+        v.itch_seq = v.itch_seq.checked_add(itch_msgs.len()) catch { _ => fail Error.Overflow }
+    }
+    v.wire_hasher.write_u8(3u8)
+    v.wire_hasher.write_bytes(mold_pkt)
+    v.emitted_mold.push(clone_bytes(mold_pkt))
+    CashStepOutput {
+        seq_num,
+        ouch_outbound,
+        itch_frames,
+        moldudp64_packet: mold_pkt,
+        fill_count,
+        total_filled_shares,
+        rejected,
+    }
+}
+
+priv fn make_itch_header(v: CashVenue, timestamp_ns: u64, seq_num: u64) -> blood_itch.ItchHeader {
+    let ts48: u64 = timestamp_ns & blood_itch.MAX_TIMESTAMP_NS
+    blood_itch.ItchHeader {
+        stock_locate: v.config.stock_locate,
+        tracking_number: (seq_num & 0xFFFF).to_u16(),
+        timestamp_ns: ts48,
+    }
+}
+
+/// Processes a single binary OUCH 5.0 event (`EnterOrder`, `CancelOrder`, or `ReplaceOrder`)
+/// through pre-trade risk, 2-phase ledger holds, CLOB matching, atomic settlement, and
+/// OUCH + ITCH `MoldUDP64` wire emission.
+pub fn CashVenue.process_event(mut v: CashVenue, ev: CashEvent) -> CashStepOutput fails { Error } {
+    let trader: CashTrader = v.traders.lookup(ev.trader_id) ?? fail Error.UnknownTrader
+    let inbound: blood_ouch.InboundMessage = blood_ouch.parse_inbound(ev.raw_ouch_frame) catch {
+        _ => fail Error.WireDecodeFailed
+    }
+    if inbound is .Modify(_) {
+        fail Error.InvalidOrder
+    }
+    // Record validated event for deterministic genesis replay.
+    v.event_log.push(CashEvent {
+        trader_id: ev.trader_id,
+        now_secs: ev.now_secs,
+        timestamp_ns: ev.timestamp_ns,
+        raw_ouch_frame: clone_bytes(ev.raw_ouch_frame),
+    })
+    let seq_num: u64 = v.clock.next_seq()?
+    match inbound {
+        .Enter(m) => v.handle_enter(trader, ev.now_secs, ev.timestamp_ns, seq_num, m)?
+        .Cancel(m) => v.handle_cancel(trader, ev.timestamp_ns, seq_num, m)?
+        .Replace(m) => v.handle_replace(trader, ev.now_secs, ev.timestamp_ns, seq_num, m)?
+        .Modify(_) => fail Error.InvalidOrder
+    }
+}
+
+priv fn CashVenue.handle_enter(
+    mut v: CashVenue,
+    trader: CashTrader,
+    now_secs: u64,
+    timestamp_ns: u64,
+    seq_num: u64,
+    m: blood_ouch.EnterOrder,
+) -> CashStepOutput fails { Error } {
+    let ouch_out: Vec<RoutedOuchFrame> = []
+    let itch_msgs: Vec<blood_itch.ItchMessage> = []
+    let (fills_n, filled_sh, rejected): (u64, u64, bool) = v.enter_order_inner(
+        trader,
+        now_secs,
+        timestamp_ns,
+        seq_num,
+        m,
+        mut ouch_out,
+        mut itch_msgs,
+    )?
+    finalize_cash_step(mut v, seq_num, move ouch_out, itch_msgs, fills_n, filled_sh, rejected)?
+}
+
+priv fn CashVenue.enter_order_inner(
+    mut v: CashVenue,
+    trader: CashTrader,
+    now_secs: u64,
+    timestamp_ns: u64,
+    seq_num: u64,
+    m: blood_ouch.EnterOrder,
+    mut ouch_out: Vec<RoutedOuchFrame>,
+    mut itch_msgs: Vec<blood_itch.ItchMessage>,
+) -> (u64, u64, bool) fails { Error } {
+    // 1. Validate symbol, price, qty, and client-ref idempotency.
+    if m.symbol != v.config.symbol {
+        emit_ouch_frame(mut v, trader.ids.trader_id, blood_ouch.OutboundMessage.Rejected(blood_ouch.OrderRejected {
+            timestamp_ns,
+            user_ref_num: m.user_ref_num,
+            reason: OUCH_REJECT_SYMBOL_MISMATCH,
+            cl_ord_id: m.cl_ord_id.clone(),
+            appendages: [],
+        }), mut ouch_out)?
+        return (0, 0, true)
+    }
+    if m.quantity == 0u32 || m.price == 0 || m.price > std.u32.MAX.to_u64() {
+        emit_ouch_frame(mut v, trader.ids.trader_id, blood_ouch.OutboundMessage.Rejected(blood_ouch.OrderRejected {
+            timestamp_ns,
+            user_ref_num: m.user_ref_num,
+            reason: OUCH_REJECT_INVALID_ORDER,
+            cl_ord_id: m.cl_ord_id.clone(),
+            appendages: [],
+        }), mut ouch_out)?
+        return (0, 0, true)
+    }
+    let ref_str: str = "${m.user_ref_num}"
+    if v.idempotency.contains(trader.ids.trader_id, ref_str) {
+        emit_ouch_frame(mut v, trader.ids.trader_id, blood_ouch.OutboundMessage.Rejected(blood_ouch.OrderRejected {
+            timestamp_ns,
+            user_ref_num: m.user_ref_num,
+            reason: OUCH_REJECT_DUPLICATE_REF,
+            cl_ord_id: m.cl_ord_id.clone(),
+            appendages: [],
+        }), mut ouch_out)?
+        return (0, 0, true)
+    }
+
+    let qty_u64: u64 = m.quantity.to_u64()
+    let notional_u64: u64 = m.price.checked_mul(qty_u64) catch { _ => fail Error.Overflow }
+    let is_buy: bool = ouch_side_is_buy(m.side)
+    let book_tif: blood_orderbook.TimeInForce = map_ouch_tif(m.time_in_force, m.quantity, m.appendages)?
+
+    // 2. Pre-trade risk dry-run (`blood_risk.RiskEngine.evaluate`).
+    let notional_i64: i64 = blood_margin.u64_to_i64_checked(notional_u64) catch {
+        _ => fail Error.Overflow
+    }
+    let signed_delta: i64 = if is_buy { notional_i64 } else { 0i64 - notional_i64 }
+    let risk_req: blood_risk.RiskCheckRequest = blood_risk.RiskCheckRequest {
+        account_id: trader.ids.trader_id,
+        instrument_id: v.config.stock_locate.to_u64(),
+        amount_minor: notional_u64,
+        signed_delta,
+        currency: "USD",
+        country: trader.country.clone(),
+        timestamp_unix: now_secs,
+    }
+    let risk_dry: blood_risk.RiskDecision = v.risk.evaluate(risk_req)
+    if risk_dry.is_declined() {
+        emit_ouch_frame(mut v, trader.ids.trader_id, blood_ouch.OutboundMessage.Rejected(blood_ouch.OrderRejected {
+            timestamp_ns,
+            user_ref_num: m.user_ref_num,
+            reason: OUCH_REJECT_RISK_LIMIT,
+            cl_ord_id: m.cl_ord_id.clone(),
+            appendages: [],
+        }), mut ouch_out)?
+        return (0, 0, true)
+    }
+
+    // 3. Place 2-phase PENDING hold in `blood_ledger` before touching the order book.
+    let hold_ledger: u32 = if is_buy { CASH_LEDGER_QUOTE } else { CASH_LEDGER_BASE }
+    let hold_debit: blood_ledger.U128 = if is_buy { trader.ids.quote_account_id } else { trader.ids.base_account_id }
+    let hold_credit: blood_ledger.U128 = if is_buy {
+        blood_ledger.U128.from_u64(CASH_ESCROW_QUOTE_ID)
+    } else {
+        blood_ledger.U128.from_u64(CASH_ESCROW_BASE_ID)
+    }
+    let hold_amt: blood_ledger.U128 = if is_buy {
+        blood_ledger.U128.from_u64(notional_u64)
+    } else {
+        blood_ledger.U128.from_u64(qty_u64)
+    }
+    let hold_tx: blood_ledger.Transfer = make_pending_hold(
+        mut v.clock,
+        hold_debit,
+        hold_credit,
+        hold_amt,
+        hold_ledger,
+    )?
+    let hold_res: Result<(), blood_ledger.Error> = try v.ledger.post_transfer(hold_tx)
+    if hold_res is .Err(le) {
+        if le == blood_ledger.Error.ExceedsCredits {
+            emit_ouch_frame(mut v, trader.ids.trader_id, blood_ouch.OutboundMessage.Rejected(blood_ouch.OrderRejected {
+                timestamp_ns,
+                user_ref_num: m.user_ref_num,
+                reason: OUCH_REJECT_INSUFFICIENT_FUNDS,
+                cl_ord_id: m.cl_ord_id.clone(),
+                appendages: [],
+            }), mut ouch_out)?
+            return (0, 0, true)
+        }
+        fail Error.LedgerError(le)
+    }
+
+    // 4. Match in `blood_orderbook.OrderBook`.
+    let oid: u64 = v.clock.next_order_id()?
+    let req: blood_orderbook.OrderRequest = blood_orderbook.OrderRequest.limit(
+        oid,
+        trader.ids.trader_id,
+        map_ouch_side(m.side),
+        m.price,
+        qty_u64,
+        book_tif,
+        blood_orderbook.StpPolicy.CancelNewest,
+    )
+    let events: Vec<blood_orderbook.BookEvent> = v.book.place_order(req) catch { e => fail Error.BookError(e) }
+
+    // Atomic FOK rejection: void the taker hold cleanly and emit OrderCanceled(IOC).
+    if events.len() == 1 {
+        if events[0] is .FokRejected { .. } {
+            let void_tx: blood_ledger.Transfer = make_void_pending(mut v.clock, hold_tx.id, hold_ledger)?
+            v.ledger.post_transfer(void_tx) catch { e => fail Error.LedgerError(e) }
+            v.idempotency.register(trader.ids.trader_id, ref_str, oid)?
+            emit_ouch_frame(mut v, trader.ids.trader_id, blood_ouch.OutboundMessage.Canceled(blood_ouch.OrderCanceled {
+                timestamp_ns,
+                user_ref_num: m.user_ref_num,
+                decrement_shares: m.quantity,
+                reason: blood_ouch.CancelReason.ImmediateOrCancel,
+                appendages: [],
+            }), mut ouch_out)?
+            return (0, 0, true)
+        }
+    }
+
+    // Commit risk state & client-order idempotency now that the order is accepted.
+    let risk_commit: blood_risk.RiskDecision = v.risk.evaluate_and_record(risk_req)
+    if risk_commit.is_declined() {
+        fail Error.InvariantViolation
+    }
+    v.idempotency.register(trader.ids.trader_id, ref_str, oid)?
+
+    // 5. Inspect fills, resting remainder, and IOC/STP cancellations.
+    let fills: Vec<blood_orderbook.Fill> = []
+    let rested_qty: u64 = 0
+    let taker_cancelled_qty: u64 = 0
+    let taker_stp_cancelled: bool = false
+    for i in 0..events.len() {
+        match events[i] {
+            .Filled(f) => { fills.push(f) }
+            .Accepted { order_id: _, side: _, price_ticks: _, qty, seq: _ } => { rested_qty = qty }
+            .Cancelled { order_id: _, remaining_qty } => { taker_cancelled_qty = remaining_qty }
+            .StpCancelled { order_id: _, remaining_qty } => {
+                taker_cancelled_qty = remaining_qty
+                taker_stp_cancelled = true
+            }
+            .FokRejected { .. } | .PostOnlyRejected { .. } => {}
+        }
+    }
+
+    // Emit OUCH OrderAccepted for the incoming order.
+    let order_state: blood_ouch.OrderState = if rested_qty != 0 {
+        blood_ouch.OrderState.Live
+    } else {
+        blood_ouch.OrderState.Dead
+    }
+    emit_ouch_frame(mut v, trader.ids.trader_id, blood_ouch.OutboundMessage.Accepted(blood_ouch.OrderAccepted {
+        timestamp_ns,
+        user_ref_num: m.user_ref_num,
+        side: m.side,
+        quantity: m.quantity,
+        symbol: m.symbol.clone(),
+        price: m.price,
+        time_in_force: m.time_in_force,
+        display: m.display,
+        order_ref_num: oid,
+        capacity: m.capacity,
+        intermarket_sweep_eligibility: m.intermarket_sweep_eligibility,
+        cross_type: m.cross_type,
+        order_state,
+        cl_ord_id: m.cl_ord_id.clone(),
+        appendages: [],
+    }), mut ouch_out)?
+
+    // 6. Settle all fills and re-establish resting holds in ONE atomic `LINKED` ledger batch!
+    let total_fill_shares: u64 = 0
+    let total_fill_cash: u64 = 0
+    for i in 0..fills.len() {
+        let f: blood_orderbook.Fill = fills[i]
+        total_fill_shares = total_fill_shares.checked_add(f.qty) catch { _ => fail Error.Overflow }
+        let f_cash: u64 = f.price_ticks.checked_mul(f.qty) catch { _ => fail Error.Overflow }
+        total_fill_cash = total_fill_cash.checked_add(f_cash) catch { _ => fail Error.Overflow }
+    }
+
+    let batch: Vec<blood_ledger.Transfer> = []
+    let taker_rest_pending_id: blood_ledger.U128 = hold_tx.id
+    let taker_rest_held_amt: blood_ledger.U128 = hold_amt
+
+    if !fills.is_empty() || rested_qty == 0 {
+        // Resolve initial taker hold: POST exact filled amount (auto-refunds price improvement + IOC remainder!) or VOID if 0 filled.
+        let taker_capture: u64 = if is_buy { total_fill_cash } else { total_fill_shares }
+        if taker_capture != 0 {
+            batch.push(make_post_pending(
+                mut v.clock,
+                hold_tx.id,
+                blood_ledger.U128.from_u64(taker_capture),
+                hold_ledger,
+            )?)
+        } else {
+            batch.push(make_void_pending(mut v.clock, hold_tx.id, hold_ledger)?)
+        }
+        // If any remainder rests on the book after partial fills, open a fresh hold for the exact resting commitment.
+        if rested_qty != 0 {
+            let rest_amt_u64: u64 = if is_buy {
+                m.price.checked_mul(rested_qty) catch { _ => fail Error.Overflow }
+            } else {
+                rested_qty
+            }
+            let rest_hold: blood_ledger.Transfer = make_pending_hold(
+                mut v.clock,
+                hold_debit,
+                hold_credit,
+                blood_ledger.U128.from_u64(rest_amt_u64),
+                hold_ledger,
+            )?
+            taker_rest_pending_id = rest_hold.id
+            taker_rest_held_amt = rest_hold.amount
+            batch.push(rest_hold)
+        }
+    }
+
+    let header: blood_itch.ItchHeader = make_itch_header(v, timestamp_ns, seq_num)
+
+    // Process every fill against resting maker orders.
+    for i in 0..fills.len() {
+        let f: blood_orderbook.Fill = fills[i]
+        let maker_ord: CashActiveOrder = v.active_orders.lookup(f.maker_order_id) ?? fail Error.InvariantViolation
+        let maker_trader: CashTrader = v.traders.lookup(maker_ord.trader_id) ?? fail Error.InvariantViolation
+        let fill_cash: u64 = f.price_ticks.checked_mul(f.qty) catch { _ => fail Error.Overflow }
+        let maker_new_rem: u64 = maker_ord.remaining_qty.checked_sub(f.qty) catch { _ => fail Error.InvariantViolation }
+        let match_num: u64 = v.clock.next_match_num()?
+
+        if is_buy {
+            // Taker is Buyer (cash already captured into CASH_ESCROW); Maker is Seller (asset in ASSET_ESCROW hold).
+            batch.push(blood_ledger.Transfer.new(
+                v.clock.next_transfer_id()?,
+                blood_ledger.U128.from_u64(CASH_ESCROW_QUOTE_ID),
+                maker_trader.ids.quote_account_id,
+                blood_ledger.U128.from_u64(fill_cash),
+                CASH_LEDGER_QUOTE,
+                CASH_TX_SETTLE,
+                v.clock.next_ledger_ts()?,
+            ))
+            batch.push(make_post_pending(
+                mut v.clock,
+                maker_ord.pending_id,
+                blood_ledger.U128.from_u64(f.qty),
+                CASH_LEDGER_BASE,
+            )?)
+            batch.push(blood_ledger.Transfer.new(
+                v.clock.next_transfer_id()?,
+                blood_ledger.U128.from_u64(CASH_ESCROW_BASE_ID),
+                trader.ids.base_account_id,
+                blood_ledger.U128.from_u64(f.qty),
+                CASH_LEDGER_BASE,
+                CASH_TX_SETTLE,
+                v.clock.next_ledger_ts()?,
+            ))
+            if maker_new_rem != 0 {
+                let new_m_hold: blood_ledger.Transfer = make_pending_hold(
+                    mut v.clock,
+                    maker_trader.ids.base_account_id,
+                    blood_ledger.U128.from_u64(CASH_ESCROW_BASE_ID),
+                    blood_ledger.U128.from_u64(maker_new_rem),
+                    CASH_LEDGER_BASE,
+                )?
+                batch.push(new_m_hold)
+                v.active_orders.insert(maker_ord.order_id, CashActiveOrder {
+                    remaining_qty: maker_new_rem,
+                    pending_id: new_m_hold.id,
+                    held_amount: new_m_hold.amount,
+                    ..maker_ord
+                })
+            } else {
+                let _ = v.active_orders.remove(maker_ord.order_id)
+                let _ = v.user_ref_to_order.remove(pack_trader_ref(maker_ord.trader_id, maker_ord.user_ref_num))
+            }
+        } else {
+            // Taker is Seller (asset already captured into ASSET_ESCROW); Maker is Buyer (cash in CASH_ESCROW hold).
+            batch.push(blood_ledger.Transfer.new(
+                v.clock.next_transfer_id()?,
+                blood_ledger.U128.from_u64(CASH_ESCROW_BASE_ID),
+                maker_trader.ids.base_account_id,
+                blood_ledger.U128.from_u64(f.qty),
+                CASH_LEDGER_BASE,
+                CASH_TX_SETTLE,
+                v.clock.next_ledger_ts()?,
+            ))
+            batch.push(make_post_pending(
+                mut v.clock,
+                maker_ord.pending_id,
+                blood_ledger.U128.from_u64(fill_cash),
+                CASH_LEDGER_QUOTE,
+            )?)
+            batch.push(blood_ledger.Transfer.new(
+                v.clock.next_transfer_id()?,
+                blood_ledger.U128.from_u64(CASH_ESCROW_QUOTE_ID),
+                trader.ids.quote_account_id,
+                blood_ledger.U128.from_u64(fill_cash),
+                CASH_LEDGER_QUOTE,
+                CASH_TX_SETTLE,
+                v.clock.next_ledger_ts()?,
+            ))
+            if maker_new_rem != 0 {
+                let rem_cash: u64 = maker_ord.limit_price.checked_mul(maker_new_rem) catch { _ => fail Error.Overflow }
+                let new_m_hold: blood_ledger.Transfer = make_pending_hold(
+                    mut v.clock,
+                    maker_trader.ids.quote_account_id,
+                    blood_ledger.U128.from_u64(CASH_ESCROW_QUOTE_ID),
+                    blood_ledger.U128.from_u64(rem_cash),
+                    CASH_LEDGER_QUOTE,
+                )?
+                batch.push(new_m_hold)
+                v.active_orders.insert(maker_ord.order_id, CashActiveOrder {
+                    remaining_qty: maker_new_rem,
+                    pending_id: new_m_hold.id,
+                    held_amount: new_m_hold.amount,
+                    ..maker_ord
+                })
+            } else {
+                let _ = v.active_orders.remove(maker_ord.order_id)
+                let _ = v.user_ref_to_order.remove(pack_trader_ref(maker_ord.trader_id, maker_ord.user_ref_num))
+            }
+        }
+
+        // Emit OUCH OrderExecuted to both Maker (Added) and Taker (Removed).
+        let maker_liq: blood_ouch.LiquidityFlag = if maker_ord.visible {
+            blood_ouch.LiquidityFlag.Added
+        } else {
+            blood_ouch.LiquidityFlag.NonDisplayedAdding
+        }
+        emit_ouch_frame(mut v, maker_ord.trader_id, blood_ouch.OutboundMessage.Executed(blood_ouch.OrderExecuted {
+            timestamp_ns,
+            user_ref_num: maker_ord.user_ref_num,
+            executed_shares: f.qty.to_u32(),
+            execution_price: f.price_ticks,
+            liquidity_flag: maker_liq,
+            match_number: match_num,
+            appendages: [],
+        }), mut ouch_out)?
+        emit_ouch_frame(mut v, trader.ids.trader_id, blood_ouch.OutboundMessage.Executed(blood_ouch.OrderExecuted {
+            timestamp_ns,
+            user_ref_num: m.user_ref_num,
+            executed_shares: f.qty.to_u32(),
+            execution_price: f.price_ticks,
+            liquidity_flag: blood_ouch.LiquidityFlag.Removed,
+            match_number: match_num,
+            appendages: [],
+        }), mut ouch_out)?
+
+        // Emit ITCH OrderExecuted (visible resting maker) or TradeNonCross (hidden resting maker).
+        if maker_ord.visible {
+            itch_msgs.push(blood_itch.ItchMessage.OrderExecuted(blood_itch.OrderExecuted {
+                header,
+                order_ref: maker_ord.order_id,
+                executed_shares: f.qty.to_u32(),
+                match_number: match_num,
+            }))
+        } else {
+            itch_msgs.push(blood_itch.ItchMessage.TradeNonCross(blood_itch.TradeNonCross {
+                header,
+                order_ref: maker_ord.order_id,
+                side: map_itch_side(maker_ord.side),
+                shares: f.qty.to_u32(),
+                stock: v.config.symbol.clone(),
+                price4: f.price_ticks.to_u32(),
+                match_number: match_num,
+            }))
+        }
+    }
+
+    post_atomic_ledger_batch(mut v.ledger, batch)?
+
+    // Register resting order and emit ITCH AddOrder (when visible).
+    let is_visible: bool = m.display != blood_ouch.Display.Hidden
+    if rested_qty != 0 {
+        v.active_orders.insert(oid, CashActiveOrder {
+            order_id: oid,
+            trader_id: trader.ids.trader_id,
+            user_ref_num: m.user_ref_num,
+            side: m.side,
+            limit_price: m.price,
+            remaining_qty: rested_qty,
+            visible: is_visible,
+            display: m.display,
+            capacity: m.capacity,
+            iso: m.intermarket_sweep_eligibility,
+            cross_type: m.cross_type,
+            tif: m.time_in_force,
+            cl_ord_id: m.cl_ord_id.clone(),
+            pending_id: taker_rest_pending_id,
+            held_amount: taker_rest_held_amt,
+        })
+        v.user_ref_to_order.insert(pack_trader_ref(trader.ids.trader_id, m.user_ref_num), oid)
+        if is_visible {
+            itch_msgs.push(blood_itch.ItchMessage.AddOrder(blood_itch.AddOrder {
+                header,
+                order_ref: oid,
+                side: map_itch_side(m.side),
+                shares: rested_qty.to_u32(),
+                stock: v.config.symbol.clone(),
+                price4: m.price.to_u32(),
+            }))
+        }
+    }
+
+    // Emit OUCH OrderCanceled for any IOC / STP unfilled remainder.
+    if taker_cancelled_qty != 0 {
+        let c_reason: blood_ouch.CancelReason = if taker_stp_cancelled {
+            blood_ouch.CancelReason.SelfMatchPrevention
+        } else {
+            blood_ouch.CancelReason.ImmediateOrCancel
+        }
+        emit_ouch_frame(mut v, trader.ids.trader_id, blood_ouch.OutboundMessage.Canceled(blood_ouch.OrderCanceled {
+            timestamp_ns,
+            user_ref_num: m.user_ref_num,
+            decrement_shares: taker_cancelled_qty.to_u32(),
+            reason: c_reason,
+            appendages: [],
+        }), mut ouch_out)?
+    }
+
+    (fills.len(), total_fill_shares, false)
+}
+
+priv fn CashVenue.handle_cancel(
+    mut v: CashVenue,
+    trader: CashTrader,
+    timestamp_ns: u64,
+    seq_num: u64,
+    m: blood_ouch.CancelOrder,
+) -> CashStepOutput fails { Error } {
+    let ouch_out: Vec<RoutedOuchFrame> = []
+    let itch_msgs: Vec<blood_itch.ItchMessage> = []
+    let ref_key: u64 = pack_trader_ref(trader.ids.trader_id, m.user_ref_num)
+    let .Some(oid) = v.user_ref_to_order.lookup(ref_key) else {
+        emit_ouch_frame(mut v, trader.ids.trader_id, blood_ouch.OutboundMessage.Rejected(blood_ouch.OrderRejected {
+            timestamp_ns,
+            user_ref_num: m.user_ref_num,
+            reason: OUCH_REJECT_UNKNOWN_ORDER,
+            cl_ord_id: "",
+            appendages: [],
+        }), mut ouch_out)?
+        return finalize_cash_step(mut v, seq_num, move ouch_out, itch_msgs, 0, 0, true)?
+    }
+    let ord: CashActiveOrder = v.active_orders.lookup(oid) ?? fail Error.InvariantViolation
+    let is_buy: bool = ouch_side_is_buy(ord.side)
+    let hold_ledger: u32 = if is_buy { CASH_LEDGER_QUOTE } else { CASH_LEDGER_BASE }
+    let header: blood_itch.ItchHeader = make_itch_header(v, timestamp_ns, seq_num)
+
+    // OUCH 5.0 CancelOrder: quantity == 0 or >= remaining -> full delete; 0 < quantity < remaining -> partial cancel.
+    let target_qty: u64 = m.quantity.to_u64()
+    if target_qty == 0 || target_qty >= ord.remaining_qty {
+        let _ = v.book.cancel_order(oid) catch { e => fail Error.BookError(e) }
+        let void_tx: blood_ledger.Transfer = make_void_pending(mut v.clock, ord.pending_id, hold_ledger)?
+        v.ledger.post_transfer(void_tx) catch { e => fail Error.LedgerError(e) }
+        let _ = v.active_orders.remove(oid)
+        let _ = v.user_ref_to_order.remove(ref_key)
+
+        emit_ouch_frame(mut v, trader.ids.trader_id, blood_ouch.OutboundMessage.Canceled(blood_ouch.OrderCanceled {
+            timestamp_ns,
+            user_ref_num: ord.user_ref_num,
+            decrement_shares: ord.remaining_qty.to_u32(),
+            reason: blood_ouch.CancelReason.UserRequested,
+            appendages: [],
+        }), mut ouch_out)?
+        if ord.visible {
+            itch_msgs.push(blood_itch.ItchMessage.OrderDelete(blood_itch.OrderDelete {
+                header,
+                order_ref: oid,
+            }))
+        }
+    } else {
+        let decrement: u64 = ord.remaining_qty - target_qty
+        let _ = v.book.modify_order(oid, ord.limit_price, target_qty) catch { e => fail Error.BookError(e) }
+        let new_hold_amt: u64 = if is_buy {
+            ord.limit_price.checked_mul(target_qty) catch { _ => fail Error.Overflow }
+        } else {
+            target_qty
+        }
+        let debit_id: blood_ledger.U128 = if is_buy { trader.ids.quote_account_id } else { trader.ids.base_account_id }
+        let credit_id: blood_ledger.U128 = if is_buy {
+            blood_ledger.U128.from_u64(CASH_ESCROW_QUOTE_ID)
+        } else {
+            blood_ledger.U128.from_u64(CASH_ESCROW_BASE_ID)
+        }
+        let void_tx: blood_ledger.Transfer = make_void_pending(mut v.clock, ord.pending_id, hold_ledger)?
+        let new_hold: blood_ledger.Transfer = make_pending_hold(
+            mut v.clock,
+            debit_id,
+            credit_id,
+            blood_ledger.U128.from_u64(new_hold_amt),
+            hold_ledger,
+        )?
+        post_atomic_ledger_batch(mut v.ledger, [void_tx, new_hold])?
+        v.active_orders.insert(oid, CashActiveOrder {
+            remaining_qty: target_qty,
+            pending_id: new_hold.id,
+            held_amount: new_hold.amount,
+            ..ord
+        })
+
+        emit_ouch_frame(mut v, trader.ids.trader_id, blood_ouch.OutboundMessage.Canceled(blood_ouch.OrderCanceled {
+            timestamp_ns,
+            user_ref_num: ord.user_ref_num,
+            decrement_shares: decrement.to_u32(),
+            reason: blood_ouch.CancelReason.UserRequested,
+            appendages: [],
+        }), mut ouch_out)?
+        if ord.visible {
+            itch_msgs.push(blood_itch.ItchMessage.OrderCancel(blood_itch.OrderCancel {
+                header,
+                order_ref: oid,
+                canceled_shares: decrement.to_u32(),
+            }))
+        }
+    }
+    finalize_cash_step(mut v, seq_num, move ouch_out, itch_msgs, 0, 0, false)?
+}
+
+priv fn CashVenue.handle_replace(
+    mut v: CashVenue,
+    trader: CashTrader,
+    now_secs: u64,
+    timestamp_ns: u64,
+    seq_num: u64,
+    m: blood_ouch.ReplaceOrder,
+) -> CashStepOutput fails { Error } {
+    let ouch_out: Vec<RoutedOuchFrame> = []
+    let itch_msgs: Vec<blood_itch.ItchMessage> = []
+    let orig_key: u64 = pack_trader_ref(trader.ids.trader_id, m.orig_user_ref_num)
+    let .Some(orig_oid) = v.user_ref_to_order.lookup(orig_key) else {
+        emit_ouch_frame(mut v, trader.ids.trader_id, blood_ouch.OutboundMessage.Rejected(blood_ouch.OrderRejected {
+            timestamp_ns,
+            user_ref_num: m.new_user_ref_num,
+            reason: OUCH_REJECT_UNKNOWN_ORDER,
+            cl_ord_id: m.cl_ord_id.clone(),
+            appendages: [],
+        }), mut ouch_out)?
+        return finalize_cash_step(mut v, seq_num, move ouch_out, itch_msgs, 0, 0, true)?
+    }
+    let orig: CashActiveOrder = v.active_orders.lookup(orig_oid) ?? fail Error.InvariantViolation
+    if m.quantity == 0u32 || m.price == 0 || m.price > std.u32.MAX.to_u64() {
+        emit_ouch_frame(mut v, trader.ids.trader_id, blood_ouch.OutboundMessage.Rejected(blood_ouch.OrderRejected {
+            timestamp_ns,
+            user_ref_num: m.new_user_ref_num,
+            reason: OUCH_REJECT_INVALID_ORDER,
+            cl_ord_id: m.cl_ord_id.clone(),
+            appendages: [],
+        }), mut ouch_out)?
+        return finalize_cash_step(mut v, seq_num, move ouch_out, itch_msgs, 0, 0, true)?
+    }
+    let new_ref_str: str = "${m.new_user_ref_num}"
+    if v.idempotency.contains(trader.ids.trader_id, new_ref_str) {
+        emit_ouch_frame(mut v, trader.ids.trader_id, blood_ouch.OutboundMessage.Rejected(blood_ouch.OrderRejected {
+            timestamp_ns,
+            user_ref_num: m.new_user_ref_num,
+            reason: OUCH_REJECT_DUPLICATE_REF,
+            cl_ord_id: m.cl_ord_id.clone(),
+            appendages: [],
+        }), mut ouch_out)?
+        return finalize_cash_step(mut v, seq_num, move ouch_out, itch_msgs, 0, 0, true)?
+    }
+
+    // Check balance headroom (available + currently held on the order being replaced) before mutating.
+    let is_buy: bool = ouch_side_is_buy(orig.side)
+    let hold_ledger: u32 = if is_buy { CASH_LEDGER_QUOTE } else { CASH_LEDGER_BASE }
+    let new_qty_u64: u64 = m.quantity.to_u64()
+    let new_hold_u64: u64 = if is_buy {
+        m.price.checked_mul(new_qty_u64) catch { _ => fail Error.Overflow }
+    } else {
+        new_qty_u64
+    }
+    let acct: blood_ledger.Account = if is_buy {
+        v.trader_quote_account(trader.ids.trader_id)?
+    } else {
+        v.trader_base_account(trader.ids.trader_id)?
+    }
+    let avail: blood_ledger.U128 = acct.available_credit() catch { e => fail Error.LedgerError(e) }
+    let total_headroom: blood_ledger.U128 = blood_ledger.U128.checked_add(avail, orig.held_amount) catch {
+        e => fail Error.LedgerError(e)
+    }
+    if blood_ledger.U128.from_u64(new_hold_u64) > total_headroom {
+        emit_ouch_frame(mut v, trader.ids.trader_id, blood_ouch.OutboundMessage.Rejected(blood_ouch.OrderRejected {
+            timestamp_ns,
+            user_ref_num: m.new_user_ref_num,
+            reason: OUCH_REJECT_INSUFFICIENT_FUNDS,
+            cl_ord_id: m.cl_ord_id.clone(),
+            appendages: [],
+        }), mut ouch_out)?
+        return finalize_cash_step(mut v, seq_num, move ouch_out, itch_msgs, 0, 0, true)?
+    }
+
+    // Check risk dry-run before mutating the resting order!
+    let new_notional_u64: u64 = m.price.checked_mul(new_qty_u64) catch { _ => fail Error.Overflow }
+    let new_notional_i64: i64 = blood_margin.u64_to_i64_checked(new_notional_u64) catch {
+        _ => fail Error.Overflow
+    }
+    let signed_delta: i64 = if is_buy { new_notional_i64 } else { 0i64 - new_notional_i64 }
+    let risk_req: blood_risk.RiskCheckRequest = blood_risk.RiskCheckRequest {
+        account_id: trader.ids.trader_id,
+        instrument_id: v.config.stock_locate.to_u64(),
+        amount_minor: new_notional_u64,
+        signed_delta,
+        currency: "USD",
+        country: trader.country.clone(),
+        timestamp_unix: now_secs,
+    }
+    if v.risk.evaluate(risk_req).is_declined() {
+        emit_ouch_frame(mut v, trader.ids.trader_id, blood_ouch.OutboundMessage.Rejected(blood_ouch.OrderRejected {
+            timestamp_ns,
+            user_ref_num: m.new_user_ref_num,
+            reason: OUCH_REJECT_RISK_LIMIT,
+            cl_ord_id: m.cl_ord_id.clone(),
+            appendages: [],
+        }), mut ouch_out)?
+        return finalize_cash_step(mut v, seq_num, move ouch_out, itch_msgs, 0, 0, true)?
+    }
+
+    // Cancel old order cleanly and enter the replacement as a fresh order.
+    let _ = v.book.cancel_order(orig_oid) catch { e => fail Error.BookError(e) }
+    let void_tx: blood_ledger.Transfer = make_void_pending(mut v.clock, orig.pending_id, hold_ledger)?
+    v.ledger.post_transfer(void_tx) catch { e => fail Error.LedgerError(e) }
+    let _ = v.active_orders.remove(orig_oid)
+    let _ = v.user_ref_to_order.remove(orig_key)
+    let header: blood_itch.ItchHeader = make_itch_header(v, timestamp_ns, seq_num)
+    if orig.visible {
+        itch_msgs.push(blood_itch.ItchMessage.OrderDelete(blood_itch.OrderDelete {
+            header,
+            order_ref: orig_oid,
+        }))
+    }
+    emit_ouch_frame(mut v, trader.ids.trader_id, blood_ouch.OutboundMessage.Canceled(blood_ouch.OrderCanceled {
+        timestamp_ns,
+        user_ref_num: orig.user_ref_num,
+        decrement_shares: orig.remaining_qty.to_u32(),
+        reason: blood_ouch.CancelReason.UserRequested,
+        appendages: [],
+    }), mut ouch_out)?
+
+    let enter_sub: blood_ouch.EnterOrder = blood_ouch.EnterOrder {
+        user_ref_num: m.new_user_ref_num,
+        side: orig.side,
+        quantity: m.quantity,
+        symbol: v.config.symbol.clone(),
+        price: m.price,
+        time_in_force: m.time_in_force,
+        display: m.display,
+        capacity: orig.capacity,
+        intermarket_sweep_eligibility: m.intermarket_sweep_eligibility,
+        cross_type: orig.cross_type,
+        cl_ord_id: m.cl_ord_id.clone(),
+        appendages: clone_bytes(m.appendages),
+    }
+    let (fills_n, filled_sh, rejected): (u64, u64, bool) = v.enter_order_inner(
+        trader,
+        now_secs,
+        timestamp_ns,
+        seq_num,
+        enter_sub,
+        mut ouch_out,
+        mut itch_msgs,
+    )?
+    finalize_cash_step(mut v, seq_num, move ouch_out, itch_msgs, fills_n, filled_sh, rejected)?
+}
+
+/// Verifies all Cash Equities runtime invariants:
+/// 1. `blood_orderbook.OrderBook.verify_invariants()` (uncrossed spread, FIFO, qty conservation)
+/// 2. `blood_ledger.Ledger.verify_invariants()` (192-bit `WideSum` conservation across quote & base ledgers)
+/// 3. Exact escrow zero-net posted balance (`credits_posted == debits_posted` on both escrows)
+/// 4. Exact parity between resting order-book commitments and `blood_ledger` pending holds
+/// 5. Strict wire decodability of every emitted OUCH 5.0 frame and ITCH 5.0 `MoldUDP64` packet
+pub fn CashVenue.verify_invariants(v: CashVenue) -> CashInvariants fails { Error } {
+    let book_inv: blood_orderbook.BookInvariants = v.book.verify_invariants() catch {
+        e => fail Error.BookError(e)
+    }
+    let ledger_inv: Vec<blood_ledger.LedgerConservation> = v.ledger.verify_invariants() catch {
+        e => fail Error.LedgerError(e)
+    }
+
+    // Check escrow accounts have zero net posted balance (every captured cent/share was disbursed).
+    let esc_q: blood_ledger.Account = v.ledger.get_account(blood_ledger.U128.from_u64(CASH_ESCROW_QUOTE_ID))
+        ?? fail Error.InvariantViolation
+    let esc_b: blood_ledger.Account = v.ledger.get_account(blood_ledger.U128.from_u64(CASH_ESCROW_BASE_ID))
+        ?? fail Error.InvariantViolation
+    if esc_q.credits_posted != esc_q.debits_posted || esc_b.credits_posted != esc_b.debits_posted {
+        fail Error.InvariantViolation
+    }
+
+    // Check active resting orders match the OrderBook 1-to-1 and sum to exact escrow pending holds.
+    let oids: [u64] = v.active_orders.keys_view()
+    if oids.len() != book_inv.resting_orders {
+        fail Error.InvariantViolation
+    }
+    let sum_cash: blood_ledger.U128 = blood_ledger.U128_ZERO
+    let sum_base: blood_ledger.U128 = blood_ledger.U128_ZERO
+    for i in 0..oids.len() {
+        let ord: CashActiveOrder = v.active_orders.lookup(oids[i]) ?? fail Error.InvariantViolation
+        let book_ord: blood_orderbook.RestingOrder = v.book.lookup_order(ord.order_id) ?? fail Error.InvariantViolation
+        if book_ord.remaining_qty != ord.remaining_qty || book_ord.price_ticks != ord.limit_price {
+            fail Error.InvariantViolation
+        }
+        if ouch_side_is_buy(ord.side) {
+            let expected_hold: u64 = ord.limit_price.checked_mul(ord.remaining_qty) catch { _ => fail Error.Overflow }
+            if ord.held_amount != blood_ledger.U128.from_u64(expected_hold) {
+                fail Error.InvariantViolation
+            }
+            sum_cash = blood_ledger.U128.checked_add(sum_cash, ord.held_amount) catch {
+                e => fail Error.LedgerError(e)
+            }
+        } else {
+            if ord.held_amount != blood_ledger.U128.from_u64(ord.remaining_qty) {
+                fail Error.InvariantViolation
+            }
+            sum_base = blood_ledger.U128.checked_add(sum_base, ord.held_amount) catch {
+                e => fail Error.LedgerError(e)
+            }
+        }
+    }
+    if sum_cash != esc_q.credits_pending || sum_base != esc_b.credits_pending {
+        fail Error.InvariantViolation
+    }
+
+    // Verify every emitted OUCH outbound frame & ITCH MoldUDP64 packet decodes cleanly.
+    for i in 0..v.emitted_ouch.len() {
+        let _ = blood_ouch.parse_outbound(v.emitted_ouch[i]) catch { _ => fail Error.WireDecodeFailed }
+    }
+    for i in 0..v.emitted_mold.len() {
+        let _ = blood_itch.parse_moldudp64_packet(v.emitted_mold[i]) catch { _ => fail Error.WireDecodeFailed }
+    }
+
+    CashInvariants {
+        book: book_inv,
+        ledger: ledger_inv,
+        resting_cash_commitment: sum_cash,
+        resting_base_commitment: sum_base,
+        escrow_cash_pending: esc_q.credits_pending,
+        escrow_base_pending: esc_b.credits_pending,
+        ouch_frames_verified: v.emitted_ouch.len(),
+        itch_packets_verified: v.emitted_mold.len(),
+    }
+}

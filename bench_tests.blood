@@ -1,0 +1,170 @@
+namespace blood_exchange
+
+/// Benchmarks 50 end-to-end Cash Equities OUCH 5.0 orders through `blood_risk`,
+/// 2-phase `blood_ledger` holds/settlement, `blood_orderbook` matching, and
+/// ITCH 5.0 `MoldUDP64` encoding.
+pub fn bench_cash_venue_50_orders(mut b: std.perf.Bencher) -> u64 {
+    let frames_res: Result<Vec<CashEvent>, Error> = try {
+        let evs: Vec<CashEvent> = Vec.with_capacity(50)
+        for i in 0..50 {
+            let is_buy: bool = (i % 2) == 1
+            let trader_id: u64 = if is_buy { 2 } else { 1 }
+            let side: blood_ouch.Side = if is_buy { blood_ouch.Side.Buy } else { blood_ouch.Side.Sell }
+            let price: u64 = if is_buy { 1_852_000 } else { 1_850_000 + (i % 3) * 1_000 }
+            let raw: Vec<u8> = blood_ouch.encode_inbound(blood_ouch.InboundMessage.Enter(blood_ouch.EnterOrder {
+                user_ref_num: (i + 1).to_u32(),
+                side,
+                quantity: 10u32,
+                symbol: "AAPL",
+                price,
+                time_in_force: blood_ouch.TimeInForce.Day,
+                display: blood_ouch.Display.Visible,
+                capacity: blood_ouch.Capacity.Agency,
+                intermarket_sweep_eligibility: blood_ouch.IsoEligibility.NotEligible,
+                cross_type: blood_ouch.CrossType.Continuous,
+                cl_ord_id: "B-${i + 1}",
+                appendages: [],
+            })) catch { _ => fail Error.WireEncodeFailed }
+            evs.push(CashEvent {
+                trader_id,
+                now_secs: 1_700_000_000 + i,
+                timestamp_ns: (i + 1) * 1_000,
+                raw_ouch_frame: raw,
+            })
+        }
+        evs
+    }
+    assert frames_res is .Ok(_)
+    let .Ok(evs) = frames_res else { return 0 }
+
+    let acc: u64 = 0
+    while b.step() {
+        let run_res: Result<u64, Error> = try {
+            let v: CashVenue = CashVenue.new(CashVenueConfig {
+                symbol: "AAPL",
+                stock_locate: 1u16,
+                itch_session: "BEX-BENCH1",
+                risk_policy: blood_risk.RiskPolicy {
+                    min_amount_minor: 1_000,
+                    max_amount_minor: 5_000_000_000,
+                    max_net_exposure_minor: 50_000_000_000,
+                    windows: [blood_risk.VelocityWindow {
+                        window_secs: 60,
+                        max_count: 500,
+                        max_volume_minor: 100_000_000_000,
+                    }],
+                    blocked_accounts: [],
+                    blocked_countries: [],
+                    allowed_currencies: ["USD"],
+                },
+            })?
+            let _ = v.register_trader(1, "US", 50_000_000_000, 10_000)?
+            let _ = v.register_trader(2, "US", 50_000_000_000, 10_000)?
+            let filled: u64 = 0
+            for i in 0..evs.len() {
+                let st: CashStepOutput = v.process_event(CashEvent {
+                    trader_id: evs[i].trader_id,
+                    now_secs: evs[i].now_secs,
+                    timestamp_ns: evs[i].timestamp_ns,
+                    raw_ouch_frame: clone_bytes(evs[i].raw_ouch_frame),
+                })?
+                filled += st.total_filled_shares
+            }
+            filled
+        }
+        if run_res is .Ok(n) {
+            acc += n
+        }
+    }
+    acc.black_box()
+}
+
+/// Benchmarks 50 end-to-end Perpetual Futures FIX SBE v1.0 orders through `blood_risk`,
+/// `blood_margin.can_open_order`, `blood_orderbook`, `blood_ledger`, CME MDP 3.0 refresh,
+/// and periodic zero-sum `blood_margin.settle_funding`.
+pub fn bench_perp_venue_50_orders_and_funding(mut b: std.perf.Bencher) -> u64 {
+    let setup_res: Result<(blood_margin.MarketSpec, Vec<Vec<u8>>), Error> = try {
+        let tiers: Vec<blood_margin.MarginTier> = blood_margin.build_continuous_tiers([
+            blood_margin.TierInput { max_notional: 500_000_000_000, im_bps: 500u32, mm_bps: 250u32 },
+            blood_margin.TierInput { max_notional: 5_000_000_000_000, im_bps: 1_000u32, mm_bps: 500u32 },
+        ]) catch { e => fail Error.MarginError(e) }
+        let spec: blood_margin.MarketSpec = blood_margin.MarketSpec {
+            market_id: 1u32,
+            max_leverage: 20u32,
+            tiers,
+            fee_bps: 5u32,
+            tick_size: 100_000,
+        }
+        let frames: Vec<Vec<u8>> = Vec.with_capacity(50)
+        for i in 0..50 {
+            let is_buy: bool = (i % 2) == 1
+            let acct: str = if is_buy { "T2" } else { "T1" }
+            let side: blood_sbe.Side = if is_buy { blood_sbe.Side.Buy } else { blood_sbe.Side.Sell }
+            let px: u64 = if is_buy { 65_100_000_000 } else { 65_000_000_000 }
+            let dec: blood_sbe.Decimal64 = price_scaled_to_decimal64(px)?
+            let raw: Vec<u8> = blood_sbe.encode_sbe_message(blood_sbe.SbeMessage.NewOrderSingle(blood_sbe.NewOrderSingleSbe {
+                cl_ord_id: "P-${i + 1}",
+                account: acct,
+                security_id: 1i32,
+                side,
+                ord_type: blood_sbe.OrdType.Limit,
+                time_in_force: blood_sbe.TimeInForce.Gtc,
+                order_qty: 100_000u32,
+                price: .Some(dec),
+                transact_time_ns: (i + 1) * 1_000,
+                text: "",
+            })) catch { _ => fail Error.WireEncodeFailed }
+            frames.push(raw)
+        }
+        (spec, frames)
+    }
+    assert setup_res is .Ok(_)
+    let .Ok((spec, frames)) = setup_res else { return 0 }
+
+    let acc: u64 = 0
+    while b.step() {
+        let run_res: Result<u64, Error> = try {
+            let v: PerpVenue = PerpVenue.new(PerpVenueConfig {
+                symbol: "BTC-PERP",
+                market_spec: clone_market_spec(spec),
+                maker_fee_bps: 2u32,
+                initial_mark_price: 65_000_000_000,
+                initial_insurance_fund: 1_000_000_000_000,
+                liquidation_fee_bps: 50u32,
+                risk_policy: blood_risk.RiskPolicy {
+                    min_amount_minor: 1_000_000,
+                    max_amount_minor: 500_000_000_000,
+                    max_net_exposure_minor: 5_000_000_000_000,
+                    windows: [blood_risk.VelocityWindow {
+                        window_secs: 60,
+                        max_count: 500,
+                        max_volume_minor: 10_000_000_000_000,
+                    }],
+                    blocked_accounts: [],
+                    blocked_countries: [],
+                    allowed_currencies: ["USD"],
+                },
+            })?
+            let _ = v.register_trader(1, "T1", "US", 500_000_000_000)?
+            let _ = v.register_trader(2, "T2", "US", 500_000_000_000)?
+            let filled: u64 = 0
+            for i in 0..frames.len() {
+                let st: PerpStepOutput = v.process_event(PerpEvent.SbeOrder {
+                    now_secs: 1_700_000_000 + i,
+                    timestamp_ns: (i + 1) * 1_000,
+                    raw_sbe_frame: clone_bytes(frames[i]),
+                })?
+                filled += st.total_filled_qty
+            }
+            let _ = v.process_event(PerpEvent.SettleFunding {
+                funding_rate_scaled: 100_000i64,
+                timestamp_ns: 60_000,
+            })?
+            filled
+        }
+        if run_res is .Ok(n) {
+            acc += n
+        }
+    }
+    acc.black_box()
+}
