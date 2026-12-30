@@ -1,8 +1,32 @@
-# `blood-exchange`
+<div align="center">
+  <img src="assets/hero-banner.png" alt="blood-exchange — Deterministic Multi-Venue Reference Exchange in Blood" width="100%" />
+</div>
 
-Deterministic, zero-float multi-venue reference exchange written in [Blood](https://github.com/anomalyco/blood), composing all seven zero-capability (`caps: []`) [`blood-finance`](https://github.com/blood-finance) primitives into Cash Equities and Perpetual Futures venues with bit-for-bit genesis replay verification.
+<p align="center">
+  <strong>Cash Equities (OUCH/ITCH) &amp; Perpetual Futures (SBE/Margin) with genesis replay.</strong>
+</p>
 
-> **Pre-alpha / unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`); not audited and not intended for production real-money trading.
+<p align="center">
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-dc2626?style=flat-square" alt="Blood 0.0.26" /></a>
+  <img src="https://img.shields.io/badge/caps-%5B.Stdio%2C%20.Env%5D-30363d?style=flat-square" alt="caps: [.Stdio, .Env]" />
+  <a href="https://github.com/jackrdye/blood-mutants"><img src="https://img.shields.io/badge/mutants-88.54%25-238636?style=flat-square" alt="Mutation kill rate 88.54%" /></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1f6feb?style=flat-square" alt="MIT OR Apache-2.0" /></a>
+</p>
+
+<p align="center">
+  <a href="#architecture-7-caps--primitives-2-venue-profiles-1-deterministic-core">Architecture</a> ·
+  <a href="#worked-demo-cash-equities--perpetual-futures-genesis-replay">Demo</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#verification--performance-scorecard">Scorecard</a> ·
+  <a href="https://github.com/blood-finance">Blood Finance Org</a>
+</p>
+
+<p align="center">
+  <img src="assets/demo.gif" alt="blood-exchange live demo: Cash Equities and Perpetual Futures deterministic genesis replay" width="100%" />
+</p>
+
+> [!WARNING]
+> **Pre-alpha / unaudited.** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money funds — use synthetic data only.
 
 ## Architecture: 7 `caps: []` Primitives, 2 Venue Profiles, 1 Deterministic Core
 
