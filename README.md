@@ -49,14 +49,14 @@ blood-exchange v0.1.0 · 7 caps:[] blood-finance packages · zero floats · dete
   fills & settlement  : 2 fills (120 sh) · buyer paid $22204.00 (price improvement refunded: $116.00)
   fok & holds hygiene : FOK rejected=true · buyer AAPL=120 sh · open levels=0/0 · pending_holds=0/0
   wire & invariants   : 9 OUCH frames + 5 ITCH MoldUDP64 packets decoded (first step ITCH msgs=1) · 192-bit WideSum OK
-  genesis replay      : 5 events -> live=0xde75c100096bc078 == replay=0xde75c100096bc078 [BIT-FOR-BIT IDENTICAL]
+  genesis replay      : 5 events -> live=0x99c61cb3eb6ba222 == replay=0x99c61cb3eb6ba222 [BIT-FOR-BIT IDENTICAL]
 
 [PERPETUAL FUTURES · BTC-PERP · FIX SBE -> Risk -> Margin -> CLOB -> Funding -> Liquidation]
-  pre-trade & match   : over-leveraged 0.50 BTC rejected=true · 0.333333+0.666667 BTC filled (1+1 fills, MDP3=81B)
+  pre-trade & match   : over-leveraged 0.50 BTC rejected=true · 0.333333+0.666667 BTC filled (1+1 fills, MDP3=53B)
   funding & dust      : rate=+0.01% · paid=$6.50 · protocol_dust=1 micro-USD · fees_vault=$45.50
   mark & liquidation  : mark=$61500.00 (Alice=AccountHealth.Liquidatable) -> liquidated=1 · backstop_oi=333333 · OI=1000000==1000000
   wire & invariants   : 9 SBE frames decoded · 192-bit WideSum OK · wallet/ledger parity OK
-  genesis replay      : 7 events -> live=0x67a54769f775a831 == replay=0x67a54769f775a831 [BIT-FOR-BIT IDENTICAL]
+  genesis replay      : 7 events -> live=0x6b218dd573f423f2 == replay=0x6b218dd573f423f2 [BIT-FOR-BIT IDENTICAL]
 ```
 
 ## Quickstart
@@ -76,10 +76,10 @@ Verified on Apple M4 Max (`macos-arm64`, Blood `0.0.26` `#26b18274`; benchmark t
 | Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: [.Stdio, .Env]` on CLI only · **7/7** `blood-finance` GitHub deps locked at `caps: []` · zero venue `needs {}` · zero floats |
-| **Checks & Sanitizers** | `blood check --all-errors` · **`0` lint findings** (`{"lexicon": true}`) · **8/8** VM & `-O3` · `--guard=underflow` · `--asan` |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**61 cases**, 14 corpus, **5,226 edges** observed across both venues + genesis replay) |
-| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **87.11%** (**169/194** killed, **25** equivalent/guard survivors, **0 unviable**, **0** timeouts) |
-| **Native `-O3` Speed** | `bench_cash_venue_50_orders`: **51,895 ns/iter** (~1.04 µs/order) · `bench_perp_venue_50_orders_and_funding`: **158,532 ns/iter** (~3.17 µs/order) |
+| **Checks & Sanitizers** | `blood check --all-errors` · **`0` lint findings** (`{"lexicon": true}`) · **16/16** VM & `-O3` · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**58 cases**, 18 corpus, **5,869 edges** observed across both venues + genesis replay) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **88.54%** (**255/288** killed, **33** equivalent/guard survivors, **0 unviable**, **0** timeouts) |
+| **Native `-O3` Speed** | `bench_cash_venue_50_orders`: **43,986 ns/iter** (~0.88 µs/order) · `bench_perp_venue_50_orders_and_funding`: **195,129 ns/iter** (~3.90 µs/order) |
 
 ```sh
 blood pkg lock
@@ -95,8 +95,8 @@ blood bench --samples 10 --min-ms 150
 
 | Benchmark | Sampled Median (`-O3`, Apple M4 Max) | p95 | Peak RSS | Notes |
 | :--- | ---: | ---: | ---: | :--- |
-| `blood_exchange.bench_cash_venue_50_orders` | **51,895 ns/iter** | 52,110 ns | 2.4 MiB | 50 OUCH 5.0 orders: decode → `blood_risk` → 2PC `blood_ledger` holds/settle → CLOB → OUCH + ITCH `MoldUDP64` (~963K orders/sec) |
-| `blood_exchange.bench_perp_venue_50_orders_and_funding` | **158,532 ns/iter** | 161,264 ns | 2.2 MiB | 50 FIX SBE orders + funding: decode → `blood_risk` → `blood_margin` → CLOB → `blood_ledger` → SBE ExecReport + CME MDP 3.0 (~315K orders/sec) |
+| `blood_exchange.bench_cash_venue_50_orders` | **43,986 ns/iter** | 45,346 ns | 2.6 MiB | 50 OUCH 5.0 orders: decode → `blood_risk` → 2PC `blood_ledger` holds/settle → CLOB → OUCH + ITCH `MoldUDP64` (~1.14M orders/sec) |
+| `blood_exchange.bench_perp_venue_50_orders_and_funding` | **195,129 ns/iter** | 197,269 ns | 2.2 MiB | 50 FIX SBE orders + funding: decode → `blood_risk` → `blood_margin` preflight → CLOB → `blood_ledger` → SBE ExecReport + CME MDP 3.0 (~256K orders/sec) |
 
 ## Composed `blood-finance` Packages (`caps: []`)
 

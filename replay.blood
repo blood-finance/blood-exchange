@@ -86,7 +86,7 @@ pub fn verify_cash_genesis_replay(live: CashVenue) -> ReplayReport fails { Error
 /// starting from genesis and verifies 100% bit-for-bit deterministic parity across:
 /// - `OrderBook` invariants and L2 depth
 /// - `blood_ledger` wallet, fee, funding, dust, and insurance balances
-/// - Every trader's `blood_margin.Position` and backstop open interest
+/// - Every trader's `blood_margin.Position`, resting order ownership, and backstop open interest
 /// - Outbound FIX SBE v1.0 `ExecutionReportSbe` and `MDIncrementalRefreshBook` wire digests
 pub fn verify_perp_genesis_replay(live: PerpVenue) -> ReplayReport fails { Error } {
     let live_inv: PerpInvariants = live.verify_invariants()?

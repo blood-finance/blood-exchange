@@ -14,12 +14,14 @@ pub enum Error {
     UnknownTrader
     DuplicateTrader
     DuplicateClientRef
+    RegistrationClosed
     WireDecodeFailed
     WireEncodeFailed
     SymbolMismatch
     InvalidOrder
     OrderNotFound
     InsufficientBalance
+    InsufficientInsuranceFund
     RiskConfigError
     LedgerError(blood_ledger.Error)
     BookError(blood_orderbook.Error)

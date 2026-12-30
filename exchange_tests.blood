@@ -380,34 +380,43 @@ test "cash_venue: OUCH -> 2PC Ledger holds -> CLOB -> price improvement -> ITCH 
     assert s5.total_filled_shares == 25
     assert v.trader_quote_account(2)?.debits_pending == blood_ledger.U128.from_u64(35 * 1_840_000)
 
-    // 5. Partial cancel on Bid (35 -> 15) emits ITCH OrderCancel and shrinks hold to 15 * 1_840_000.
+    // 5. OUCH 5.0 partial cancel on Bid (cum_executed=25, open 35 -> 15 via total intended qty=40)
+    //    emits ITCH OrderCancel and shrinks hold to 15 * 1_840_000.
     let s6: CashStepOutput = v.process_event(CashEvent {
         trader_id: 2,
         now_secs: 1_005,
         timestamp_ns: 600_000,
-        raw_ouch_frame: enc_ouch_cancel(21u32, 15u32)?,
+        raw_ouch_frame: enc_ouch_cancel(21u32, 40u32)?,
     })?
     let pkt6: blood_itch.MoldUdp64Packet = blood_itch.parse_moldudp64_packet(s6.moldudp64_packet) catch { _ => fail Error.WireDecodeFailed }
     assert pkt6.messages.len() == 1
     assert pkt6.messages[0] is .OrderCancel(_)
     assert v.trader_quote_account(2)?.debits_pending == blood_ledger.U128.from_u64(15 * 1_840_000)
 
-    // 6. Replace resting Bid (ref 21 -> ref 22, 20 @ $184.5000) emits OrderDelete + AddOrder.
+    // 6. OUCH 5.0 Replace resting Bid (ref 21 -> ref 22, cum_executed=25 + 20 open = 45 total @ $184.5000)
+    //    emits OutboundMessage.Replaced + ITCH OrderDelete + AddOrder.
     let s7: CashStepOutput = v.process_event(CashEvent {
         trader_id: 2,
         now_secs: 1_006,
         timestamp_ns: 700_000,
-        raw_ouch_frame: enc_ouch_replace(21u32, 22u32, 20u32, 1_845_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "BID-REP")?,
+        raw_ouch_frame: enc_ouch_replace(21u32, 22u32, 45u32, 1_845_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "BID-REP")?,
     })?
     assert !s7.rejected
+    assert s7.ouch_outbound.len() == 1
+    let .Replaced(rep_out) = (blood_ouch.parse_outbound(s7.ouch_outbound[0].raw_frame) catch { _ => fail Error.WireDecodeFailed }) else {
+        fail Error.InvariantViolation
+    }
+    assert rep_out.orig_user_ref_num == 21u32
+    assert rep_out.new_user_ref_num == 22u32
+    assert rep_out.quantity == 20u32
     let pkt7: blood_itch.MoldUdp64Packet = blood_itch.parse_moldudp64_packet(s7.moldudp64_packet) catch { _ => fail Error.WireDecodeFailed }
     assert pkt7.messages.len() == 2
     assert pkt7.messages[0] is .OrderDelete(_)
     assert pkt7.messages[1] is .AddOrder(_)
     assert v.trader_quote_account(2)?.debits_pending == blood_ledger.U128.from_u64(20 * 1_845_000)
 
-    // 7. Full cancels (both qty == 0 AND exact qty == remaining_qty) leave book empty and pending holds == 0!
-    let _ = v.process_event(CashEvent { trader_id: 2, now_secs: 1_007, timestamp_ns: 800_000, raw_ouch_frame: enc_ouch_cancel(22u32, 20u32)? })?
+    // 7. Full cancels (qty <= cum_executed and qty == 0) leave book empty and pending holds == 0!
+    let _ = v.process_event(CashEvent { trader_id: 2, now_secs: 1_007, timestamp_ns: 800_000, raw_ouch_frame: enc_ouch_cancel(22u32, 25u32)? })?
     let _ = v.process_event(CashEvent { trader_id: 1, now_secs: 1_008, timestamp_ns: 900_000, raw_ouch_frame: enc_ouch_cancel(11u32, 0u32)? })?
     let inv: CashInvariants = v.verify_invariants()?
     assert inv.book.resting_orders == 0
@@ -486,13 +495,13 @@ test "cash_venue: FOK rejection, IOC remainder void, STP, and every OUCH reject 
     }
     assert r_bigpx.reason == OUCH_REJECT_INVALID_ORDER
 
-    // IOC with MinQty < qty is treated as IOC (NOT FOK), filling what's available or canceling 0!
+    // IOC with MinQty(5) when 0 shares are executable at limit cancels cleanly with 0 fills!
     let partial_minqty: Vec<u8> = blood_ouch.encode_appendages([blood_ouch.Appendage.MinQty(5u32)]) catch { _ => fail Error.WireEncodeFailed }
     let s_ioc_miss: CashStepOutput = v.process_event(CashEvent {
         trader_id: 2, now_secs: 103, timestamp_ns: 4_300,
         raw_ouch_frame: enc_ouch_enter(43u32, blood_ouch.Side.Buy, 10u32, "AAPL", 900_000, blood_ouch.TimeInForce.ImmediateOrCancel, blood_ouch.Display.Visible, "IOC-MISS", partial_minqty)?,
     })?
-    assert !s_ioc_miss.rejected
+    assert s_ioc_miss.rejected
     assert s_ioc_miss.fill_count == 0
     assert v.trader_quote_account(2)?.debits_pending == blood_ledger.U128_ZERO
 
@@ -550,6 +559,7 @@ test "cash_venue: FOK rejection, IOC remainder void, STP, and every OUCH reject 
         raw_ouch_frame: enc_ouch_replace(1u32, 981u32, 5u32, 0, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "REP-P0")?,
     })?
     assert s_rep_p0.rejected
+    assert v.l2_snapshot(5).asks.len() == 1 && v.l2_snapshot(5).asks[0].total_qty == 20
     let s_rep_phi: CashStepOutput = v.process_event(CashEvent {
         trader_id: 1, now_secs: 109, timestamp_ns: 9_520,
         raw_ouch_frame: enc_ouch_replace(1u32, 982u32, 5u32, std.u32.MAX.to_u64() + 1, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "REP-PHI")?,
@@ -691,7 +701,7 @@ test "perp_venue: validation, over-leverage rejection, SBE MDP3 roundtrip, PnL, 
     })?
     assert s_fok.rejected
 
-    // 3. Bob posts Ask 0.3 BTC @ $65,000 and Ask 0.7 BTC @ $66,000 (tests non-exact conservative Long/Short entry price rounding!).
+    // 3. Bob posts Ask 0.3 BTC @ $65,000 and Ask 0.7 BTC @ $66,000 (tests exact CME MDP 3.0 New deltas + conservative entry price rounding!).
     let s_b1: PerpStepOutput = v.process_event(PerpEvent.SbeOrder {
         now_secs: 103, timestamp_ns: 4_000,
         raw_sbe_frame: enc_sbe_limit("B-ASK-1", "BOB", 1i32, blood_sbe.Side.Sell, 300_000u32, 65_000_000_001, blood_sbe.TimeInForce.Gtc, 4_000)?,
@@ -699,9 +709,10 @@ test "perp_venue: validation, over-leverage rejection, SBE MDP3 roundtrip, PnL, 
     let .MDIncrementalRefreshBook(md1) = (blood_sbe.decode_sbe_message(s_b1.md_refresh) catch { _ => fail Error.WireDecodeFailed }) else {
         fail Error.InvariantViolation
     }
-    assert md1.entries.len() == 2
+    assert md1.entries.len() == 1
     assert md1.entries[0].price_level == 1u8
-    assert md1.entries[1].price_level == 1u8
+    assert md1.entries[0].update_action == blood_sbe.MDUpdateAction.New
+    assert md1.entries[0].entry_type == blood_sbe.MDEntryType.Offer
 
     let s_b2: PerpStepOutput = v.process_event(PerpEvent.SbeOrder {
         now_secs: 104, timestamp_ns: 5_000,
@@ -710,8 +721,9 @@ test "perp_venue: validation, over-leverage rejection, SBE MDP3 roundtrip, PnL, 
     let .MDIncrementalRefreshBook(md2) = (blood_sbe.decode_sbe_message(s_b2.md_refresh) catch { _ => fail Error.WireDecodeFailed }) else {
         fail Error.InvariantViolation
     }
-    assert md2.entries.len() == 3
-    assert md2.entries[2].price_level == 2u8
+    assert md2.entries.len() == 1
+    assert md2.entries[0].price_level == 2u8
+    assert md2.entries[0].update_action == blood_sbe.MDUpdateAction.New
 
     // 4. Alice buys 1.0 BTC via Market order -> sweeps both levels:
     //    total = 300_000 * 65_000_000_001 + 700_000 * 66_000_000_000 = 65_700_000_000_300_000 (rem=300_000 != 0)
@@ -920,7 +932,7 @@ test "perp_venue: zero-sum funding with protocol_dust, mark-drop liquidation, ba
 }
 
 test "invariants & risk: fault injection catches every CashVenue and PerpVenue invariant breach + exposure netting & max_notional" {
-    // A. PerpVenue signed net-exposure netting & MAX_NOTIONAL_EXCEEDED
+    // A. PerpVenue signed net-exposure netting (on executed fills only!) & MAX_NOTIONAL_EXCEEDED
     let pv_exp: PerpVenue = PerpVenue.new(PerpVenueConfig {
         symbol: "BTC-PERP",
         market_spec: test_perp_spec()?,
@@ -931,23 +943,36 @@ test "invariants & risk: fault injection catches every CashVenue and PerpVenue i
         risk_policy: test_risk_policy(2_000_000_000_000, 100_000_000_000, 100),
     })?
     let _ = pv_exp.register_trader(1, "T1", "US", 500_000_000_000)?
-    // Buy 1.0 BTC ($65k <= $100k exposure cap) succeeds; Sell 1.0 BTC offsets net exposure to $0; Buy 1.0 BTC succeeds again!
+    let _ = pv_exp.register_trader(2, "T2", "US", 500_000_000_000)?
+    // Executed Buy 1.0 BTC ($65k <= $100k exposure cap) succeeds; Executed Sell 1.0 BTC offsets net exposure to $0;
+    // Executed Buy 1.0 BTC succeeds again; 2nd Buy 1.0 BTC without offsetting exceeds $100k net exposure!
+    let _ = pv_exp.process_event(PerpEvent.SbeOrder {
+        now_secs: 9, timestamp_ns: 900,
+        raw_sbe_frame: enc_sbe_limit("M1", "T2", 1i32, blood_sbe.Side.Sell, 1_000_000u32, 65_000_000_000, blood_sbe.TimeInForce.Gtc, 900)?,
+    })?
     let s_e1: PerpStepOutput = pv_exp.process_event(PerpEvent.SbeOrder {
         now_secs: 10, timestamp_ns: 1_000,
         raw_sbe_frame: enc_sbe_limit("E1", "T1", 1i32, blood_sbe.Side.Buy, 1_000_000u32, 65_000_000_000, blood_sbe.TimeInForce.Ioc, 1_000)?,
     })?
-    assert !s_e1.rejected
+    assert !s_e1.rejected && s_e1.fill_count == 1
+    let _ = pv_exp.process_event(PerpEvent.SbeOrder {
+        now_secs: 10, timestamp_ns: 1_500,
+        raw_sbe_frame: enc_sbe_limit("M2", "T2", 1i32, blood_sbe.Side.Buy, 1_000_000u32, 65_000_000_000, blood_sbe.TimeInForce.Gtc, 1_500)?,
+    })?
     let s_e2: PerpStepOutput = pv_exp.process_event(PerpEvent.SbeOrder {
         now_secs: 11, timestamp_ns: 2_000,
         raw_sbe_frame: enc_sbe_limit("E2", "T1", 1i32, blood_sbe.Side.Sell, 1_000_000u32, 65_000_000_000, blood_sbe.TimeInForce.Ioc, 2_000)?,
     })?
-    assert !s_e2.rejected
-    // Buy 1.0 BTC twice without offsetting -> 2nd exceeds $100k net exposure!
+    assert !s_e2.rejected && s_e2.fill_count == 1
+    let _ = pv_exp.process_event(PerpEvent.SbeOrder {
+        now_secs: 11, timestamp_ns: 2_500,
+        raw_sbe_frame: enc_sbe_limit("M3", "T2", 1i32, blood_sbe.Side.Sell, 1_000_000u32, 65_000_000_000, blood_sbe.TimeInForce.Gtc, 2_500)?,
+    })?
     let s_e3: PerpStepOutput = pv_exp.process_event(PerpEvent.SbeOrder {
         now_secs: 12, timestamp_ns: 3_000,
         raw_sbe_frame: enc_sbe_limit("E3", "T1", 1i32, blood_sbe.Side.Buy, 1_000_000u32, 65_000_000_000, blood_sbe.TimeInForce.Ioc, 3_000)?,
     })?
-    assert !s_e3.rejected
+    assert !s_e3.rejected && s_e3.fill_count == 1
     let s_e4: PerpStepOutput = pv_exp.process_event(PerpEvent.SbeOrder {
         now_secs: 13, timestamp_ns: 4_000,
         raw_sbe_frame: enc_sbe_limit("E4", "T1", 1i32, blood_sbe.Side.Buy, 1_000_000u32, 65_000_000_000, blood_sbe.TimeInForce.Ioc, 4_000)?,
@@ -1192,4 +1217,1023 @@ test "seeded fuzz: randomized CashVenue and PerpVenue streams preserve all invar
     let perp_rep: ReplayReport = verify_perp_genesis_replay(pv)?
     assert perp_rep.bit_for_bit_identical
     assert seed < std.u64.MAX
+}
+
+
+// =============================================================================
+// 5. Hardening Regression Tests (All Astra + Fable Security & Conformance Probes)
+// =============================================================================
+
+priv fn enc_sbe_market_tif(
+    cl_ord_id: str,
+    account: str,
+    side: blood_sbe.Side,
+    qty: u32,
+    tif: blood_sbe.TimeInForce,
+    ts: u64,
+) -> Vec<u8> fails { Error } {
+    blood_sbe.encode_sbe_message(blood_sbe.SbeMessage.NewOrderSingle(blood_sbe.NewOrderSingleSbe {
+        cl_ord_id: cl_ord_id.clone(),
+        account: account.clone(),
+        security_id: 1i32,
+        side,
+        ord_type: blood_sbe.OrdType.Market,
+        time_in_force: tif,
+        order_qty: qty,
+        price: .None,
+        transact_time_ns: ts,
+        text: "",
+    })) catch { _ => fail Error.WireEncodeFailed }
+}
+
+test "regression [F1]: resting-order margin reservation, combined tier max_notional, and maker-fee reserve vs insurance fund" {
+    // A. Multiple resting bids cannot bypass initial margin reservation!
+    let v: PerpVenue = test_perp_venue(65_000_000_000)?
+    // $2,000 wallet: 0.5 BTC @ $65,000 needs $1,625 IM + ~$16.25 fee -> 1 bid fits, 2nd bid (1.0 BTC total) needs $3,250 IM -> REJECTED!
+    let _ = v.register_trader(1, "ALICE", "US", 2_000_000_000)?
+    let s1: PerpStepOutput = v.process_event(PerpEvent.SbeOrder {
+        now_secs: 100, timestamp_ns: 1_000,
+        raw_sbe_frame: enc_sbe_limit("R1", "ALICE", 1i32, blood_sbe.Side.Buy, 500_000u32, 65_000_000_000, blood_sbe.TimeInForce.Gtc, 1_000)?,
+    })?
+    assert !s1.rejected
+    let s2: PerpStepOutput = v.process_event(PerpEvent.SbeOrder {
+        now_secs: 101, timestamp_ns: 2_000,
+        raw_sbe_frame: enc_sbe_limit("R2", "ALICE", 1i32, blood_sbe.Side.Buy, 500_000u32, 65_000_000_000, blood_sbe.TimeInForce.Gtc, 2_000)?,
+    })?
+    assert s2.rejected
+    let .ExecutionReport(er2) = (blood_sbe.decode_sbe_message(s2.exec_reports[0]) catch { _ => fail Error.WireDecodeFailed }) else {
+        fail Error.InvariantViolation
+    }
+    assert er2.reject_reason == "INSUFFICIENT_MARGIN"
+
+    // B. Combined resting + new order exceeding top_tier.max_notional ($1,000,000) is rejected with MAX_NOTIONAL_EXCEEDED!
+    let v_tier: PerpVenue = PerpVenue.new(PerpVenueConfig {
+        symbol: "BTC-PERP",
+        market_spec: test_perp_spec()?,
+        maker_fee_bps: 2u32,
+        initial_mark_price: 65_000_000_000,
+        initial_insurance_fund: 100_000_000_000,
+        liquidation_fee_bps: 50u32,
+        risk_policy: test_risk_policy(5_000_000_000_000, 5_000_000_000_000, 100),
+    })?
+    let _ = v_tier.register_trader(1, "WHALE", "US", 500_000_000_000)?
+    let st1: PerpStepOutput = v_tier.process_event(PerpEvent.SbeOrder {
+        now_secs: 100, timestamp_ns: 1_000,
+        raw_sbe_frame: enc_sbe_limit("W1", "WHALE", 1i32, blood_sbe.Side.Buy, 10_000_000u32, 65_000_000_000, blood_sbe.TimeInForce.Gtc, 1_000)?,
+    })?
+    assert !st1.rejected
+    let st2: PerpStepOutput = v_tier.process_event(PerpEvent.SbeOrder {
+        now_secs: 101, timestamp_ns: 2_000,
+        raw_sbe_frame: enc_sbe_limit("W2", "WHALE", 1i32, blood_sbe.Side.Buy, 10_000_000u32, 65_000_000_000, blood_sbe.TimeInForce.Gtc, 2_000)?,
+    })?
+    assert st2.rejected
+    let .ExecutionReport(ert2) = (blood_sbe.decode_sbe_message(st2.exec_reports[0]) catch { _ => fail Error.WireDecodeFailed }) else {
+        fail Error.InvariantViolation
+    }
+    assert ert2.reject_reason == "MAX_NOTIONAL_EXCEEDED"
+
+    // C. High maker_fee_bps (50%) must be reserved upfront and NEVER draw on the Insurance Fund!
+    let v_fee: PerpVenue = PerpVenue.new(PerpVenueConfig {
+        symbol: "BTC-PERP",
+        market_spec: test_perp_spec()?,
+        maker_fee_bps: 5_000u32,
+        initial_mark_price: 100_000_000,
+        initial_insurance_fund: 1_000_000_000,
+        liquidation_fee_bps: 50u32,
+        risk_policy: test_risk_policy(500_000_000_000, 2_000_000_000_000, 100),
+    })?
+    // Trader 1 has $50: 1.0 BTC @ $100 needs $5 IM + $50 maker fee = $55 > $50 -> REJECTED upfront!
+    let _ = v_fee.register_trader(1, "M1", "US", 50_000_000)?
+    // Trader 2 has $60: covers $5 IM + $50 maker fee -> allowed; when filled, Insurance Fund is UNTOUCHED!
+    let _ = v_fee.register_trader(2, "M2", "US", 60_000_000)?
+    let _ = v_fee.register_trader(3, "TAKER", "US", 500_000_000)?
+    let sf_rej: PerpStepOutput = v_fee.process_event(PerpEvent.SbeOrder {
+        now_secs: 10, timestamp_ns: 1_000,
+        raw_sbe_frame: enc_sbe_limit("MF-BAD", "M1", 1i32, blood_sbe.Side.Sell, 1_000_000u32, 100_000_000, blood_sbe.TimeInForce.Gtc, 1_000)?,
+    })?
+    assert sf_rej.rejected
+    let sf_ok: PerpStepOutput = v_fee.process_event(PerpEvent.SbeOrder {
+        now_secs: 11, timestamp_ns: 2_000,
+        raw_sbe_frame: enc_sbe_limit("MF-OK", "M2", 1i32, blood_sbe.Side.Sell, 1_000_000u32, 100_000_000, blood_sbe.TimeInForce.Gtc, 2_000)?,
+    })?
+    assert !sf_ok.rejected
+    let sf_fill: PerpStepOutput = v_fee.process_event(PerpEvent.SbeOrder {
+        now_secs: 12, timestamp_ns: 3_000,
+        raw_sbe_frame: enc_sbe_limit("MF-BUY", "TAKER", 1i32, blood_sbe.Side.Buy, 1_000_000u32, 100_000_000, blood_sbe.TimeInForce.Ioc, 3_000)?,
+    })?
+    assert !sf_fill.rejected && sf_fill.fill_count == 1
+    assert v_fee.wallet_balance(2)? == 10_000_000i64
+    let inv_fee: PerpInvariants = v_fee.verify_invariants()?
+    assert inv_fee.insurance_fund_balance == 1_000_000_000i64
+    assert verify_perp_genesis_replay(v_fee)?.bit_for_bit_identical
+}
+
+test "regression [F2]: market-buy $120 ask with $6 wallet against $100 mark rejected & Market FOK preserved" {
+    let v: PerpVenue = PerpVenue.new(PerpVenueConfig {
+        symbol: "BTC-PERP",
+        market_spec: test_perp_spec()?,
+        maker_fee_bps: 2u32,
+        initial_mark_price: 100_000_000,
+        initial_insurance_fund: 10_000_000_000,
+        liquidation_fee_bps: 50u32,
+        risk_policy: test_risk_policy(500_000_000_000, 2_000_000_000_000, 100),
+    })?
+    // Seller rests 1.0 BTC Ask @ $120 against $100 mark.
+    // Buyer 1 has $6 wallet (Astra probe); Buyer 2 has $24 wallet (passes naive IM=$6, fails post-fill -$20 PnL!).
+    // Buyer 3 has $30 wallet (covers -$20 PnL + $5 IM + fee -> succeeds!).
+    let _ = v.register_trader(1, "SELLER", "US", 1_000_000_000)?
+    let _ = v.register_trader(2, "B6", "US", 6_000_000)?
+    let _ = v.register_trader(3, "B24", "US", 24_000_000)?
+    let _ = v.register_trader(4, "B30", "US", 30_000_000)?
+
+    let _ = v.process_event(PerpEvent.SbeOrder {
+        now_secs: 10, timestamp_ns: 1_000,
+        raw_sbe_frame: enc_sbe_limit("S-120", "SELLER", 1i32, blood_sbe.Side.Sell, 1_000_000u32, 120_000_000, blood_sbe.TimeInForce.Gtc, 1_000)?,
+    })?
+
+    // $6 wallet Market Buy 1.0 BTC -> REJECTED!
+    let s_b6: PerpStepOutput = v.process_event(PerpEvent.SbeOrder {
+        now_secs: 11, timestamp_ns: 2_000,
+        raw_sbe_frame: enc_sbe_market("MKT-B6", "B6", blood_sbe.Side.Buy, 1_000_000u32, 2_000)?,
+    })?
+    assert s_b6.rejected && s_b6.fill_count == 0
+    assert v.trader_position(2)?.qty == 0
+
+    // $24 wallet Market Buy AND crossing Limit Buy @ $120 -> BOTH REJECTED (post-fill equity $3.94 < $5 IM)!
+    let s_b24_mkt: PerpStepOutput = v.process_event(PerpEvent.SbeOrder {
+        now_secs: 12, timestamp_ns: 3_000,
+        raw_sbe_frame: enc_sbe_market("MKT-B24", "B24", blood_sbe.Side.Buy, 1_000_000u32, 3_000)?,
+    })?
+    assert s_b24_mkt.rejected && s_b24_mkt.fill_count == 0
+    let s_b24_lim: PerpStepOutput = v.process_event(PerpEvent.SbeOrder {
+        now_secs: 13, timestamp_ns: 4_000,
+        raw_sbe_frame: enc_sbe_limit("LIM-B24", "B24", 1i32, blood_sbe.Side.Buy, 1_000_000u32, 120_000_000, blood_sbe.TimeInForce.Ioc, 4_000)?,
+    })?
+    assert s_b24_lim.rejected && s_b24_lim.fill_count == 0
+
+    // Market FOK for 1.5 BTC against 1.0 BTC Ask -> MUST preserve `.Fok` and reject with 0 fills!
+    let s_fok_fail: PerpStepOutput = v.process_event(PerpEvent.SbeOrder {
+        now_secs: 14, timestamp_ns: 5_000,
+        raw_sbe_frame: enc_sbe_market_tif("MFOK-FAIL", "B30", blood_sbe.Side.Buy, 1_500_000u32, blood_sbe.TimeInForce.Fok, 5_000)?,
+    })?
+    assert s_fok_fail.rejected && s_fok_fail.fill_count == 0
+    let .ExecutionReport(er_fok) = (blood_sbe.decode_sbe_message(s_fok_fail.exec_reports[0]) catch { _ => fail Error.WireDecodeFailed }) else {
+        fail Error.InvariantViolation
+    }
+    assert er_fok.reject_reason == "FOK_REJECTED"
+
+    // Market FOK for exact 1.0 BTC by sufficiently funded $30 wallet -> fills cleanly and stays Healthy!
+    let s_fok_ok: PerpStepOutput = v.process_event(PerpEvent.SbeOrder {
+        now_secs: 15, timestamp_ns: 6_000,
+        raw_sbe_frame: enc_sbe_market_tif("MFOK-OK", "B30", blood_sbe.Side.Buy, 1_000_000u32, blood_sbe.TimeInForce.Fok, 6_000)?,
+    })?
+    assert !s_fok_ok.rejected && s_fok_ok.fill_count == 1
+    assert v.trader_health(4)?.health_status == blood_margin.AccountHealth.Healthy
+    assert verify_perp_genesis_replay(v)?.bit_for_bit_identical
+}
+
+test "regression [F3+F4]: healthy funding against equity, zero insurance fund non-negative, i64.MAX wallet overflow & atomic staged liquidation" {
+    // A. Healthy long paying funding when cash wallet < funding payment -> wallet goes negative against
+    //    positive unrealized PnL while Insurance Fund is 100% UNTOUCHED!
+    let v_f: PerpVenue = PerpVenue.new(PerpVenueConfig {
+        symbol: "BTC-PERP",
+        market_spec: test_perp_spec()?,
+        maker_fee_bps: 2u32,
+        initial_mark_price: 10_000_000_000,
+        initial_insurance_fund: 100_000_000_000,
+        liquidation_fee_bps: 50u32,
+        risk_policy: test_risk_policy(500_000_000_000, 2_000_000_000_000, 100),
+    })?
+    // Long has $600 wallet -> opens 1.0 BTC @ $10,000 ($500 IM).
+    let _ = v_f.register_trader(1, "LONG", "US", 600_000_000)?
+    let _ = v_f.register_trader(2, "SHORT", "US", 50_000_000_000)?
+    let _ = v_f.process_event(PerpEvent.SbeOrder {
+        now_secs: 10, timestamp_ns: 1_000,
+        raw_sbe_frame: enc_sbe_limit("S1", "SHORT", 1i32, blood_sbe.Side.Sell, 1_000_000u32, 10_000_000_000, blood_sbe.TimeInForce.Gtc, 1_000)?,
+    })?
+    let _ = v_f.process_event(PerpEvent.SbeOrder {
+        now_secs: 11, timestamp_ns: 2_000,
+        raw_sbe_frame: enc_sbe_limit("L1", "LONG", 1i32, blood_sbe.Side.Buy, 1_000_000u32, 10_000_000_000, blood_sbe.TimeInForce.Ioc, 2_000)?,
+    })?
+    // Mark rallies to $20,000 -> Long has +$10,000 unrealized PnL!
+    let _ = v_f.process_event(PerpEvent.UpdateMarkPrice { mark_price: 20_000_000_000, timestamp_ns: 3_000 })?
+    // Settle +5% funding (+50_000_000 scaled -> Long owes $1,000 > ~$595 cash wallet, yet equity is +$9,595 Healthy!).
+    let ins_before: i64 = v_f.verify_invariants()?.insurance_fund_balance
+    let _ = v_f.process_event(PerpEvent.SettleFunding { funding_rate_scaled: 50_000_000i64, timestamp_ns: 4_000 })?
+    assert v_f.wallet_balance(1)? < 0i64
+    assert v_f.trader_health(1)?.health_status == blood_margin.AccountHealth.Healthy
+    assert v_f.verify_invariants()?.insurance_fund_balance == ins_before
+    assert verify_perp_genesis_replay(v_f)?.bit_for_bit_identical
+
+    // B. Zero Insurance Fund: bankrupt liquidation fails cleanly with InsufficientInsuranceFund
+    //    and insurance_fund_balance NEVER goes negative!
+    let v_z: PerpVenue = PerpVenue.new(PerpVenueConfig {
+        symbol: "BTC-PERP",
+        market_spec: test_perp_spec()?,
+        maker_fee_bps: 2u32,
+        initial_mark_price: 10_000_000_000,
+        initial_insurance_fund: 0,
+        liquidation_fee_bps: 50u32,
+        risk_policy: test_risk_policy(500_000_000_000, 2_000_000_000_000, 100),
+    })?
+    let _ = v_z.register_trader(1, "L", "US", 600_000_000)?
+    let _ = v_z.register_trader(2, "S", "US", 50_000_000_000)?
+    let _ = v_z.process_event(PerpEvent.SbeOrder {
+        now_secs: 10, timestamp_ns: 1_000,
+        raw_sbe_frame: enc_sbe_limit("S1", "S", 1i32, blood_sbe.Side.Sell, 1_000_000u32, 10_000_000_000, blood_sbe.TimeInForce.Gtc, 1_000)?,
+    })?
+    let _ = v_z.process_event(PerpEvent.SbeOrder {
+        now_secs: 11, timestamp_ns: 2_000,
+        raw_sbe_frame: enc_sbe_limit("L1", "L", 1i32, blood_sbe.Side.Buy, 1_000_000u32, 10_000_000_000, blood_sbe.TimeInForce.Ioc, 2_000)?,
+    })?
+    let _ = v_z.process_event(PerpEvent.UpdateMarkPrice { mark_price: 5_000_000_000, timestamp_ns: 3_000 })?
+    assert (try v_z.process_event(PerpEvent.SweepLiquidations { timestamp_ns: 4_000 })) == .Err(Error.InsufficientInsuranceFund)
+    // Position & invariants remain 100% intact and insurance_fund_balance == 0!
+    assert v_z.trader_position(1)?.qty == 1_000_000
+    assert v_z.verify_invariants()?.insurance_fund_balance == 0i64
+    assert verify_perp_genesis_replay(v_z)?.bit_for_bit_identical
+
+    // C. i64.MAX wallet overflow prevented BEFORE posting to blood_ledger!
+    let v_ovf: PerpVenue = PerpVenue.new(PerpVenueConfig {
+        symbol: "BTC-PERP",
+        market_spec: test_perp_spec()?,
+        maker_fee_bps: 0u32,
+        initial_mark_price: 10_000_000_000,
+        initial_insurance_fund: 10_000_000_000,
+        liquidation_fee_bps: 50u32,
+        risk_policy: test_risk_policy(500_000_000_000, 2_000_000_000_000, 100),
+    })?
+    let _ = v_ovf.register_trader(1, "MAXW", "US", std.i64.MAX.to_u64())?
+    let _ = v_ovf.register_trader(2, "LONG", "US", 50_000_000_000)?
+    let _ = v_ovf.process_event(PerpEvent.SbeOrder {
+        now_secs: 10, timestamp_ns: 1_000,
+        raw_sbe_frame: enc_sbe_limit("S1", "MAXW", 1i32, blood_sbe.Side.Sell, 1_000_000u32, 10_000_000_000, blood_sbe.TimeInForce.Gtc, 1_000)?,
+    })?
+    let _ = v_ovf.process_event(PerpEvent.SbeOrder {
+        now_secs: 11, timestamp_ns: 2_000,
+        raw_sbe_frame: enc_sbe_limit("L1", "LONG", 1i32, blood_sbe.Side.Buy, 1_000_000u32, 10_000_000_000, blood_sbe.TimeInForce.Ioc, 2_000)?,
+    })?
+    // Positive funding credits Short ("MAXW"), which would exceed i64.MAX -> MUST fail cleanly with Overflow!
+    assert (try v_ovf.process_event(PerpEvent.SettleFunding { funding_rate_scaled: 100_000i64, timestamp_ns: 3_000 })) == .Err(Error.Overflow)
+    assert v_ovf.wallet_balance(1)? == std.i64.MAX
+    let _ = v_ovf.verify_invariants()?
+    assert verify_perp_genesis_replay(v_ovf)?.bit_for_bit_identical
+
+    // D. Atomic staged liquidation on u64.MAX mark price: mid-sweep overflow leaves ZERO partial mutations!
+    let v_atm: PerpVenue = PerpVenue.new(PerpVenueConfig {
+        symbol: "BTC-PERP",
+        market_spec: test_perp_spec()?,
+        maker_fee_bps: 2u32,
+        initial_mark_price: 10_000_000_000,
+        initial_insurance_fund: 100_000_000_000,
+        liquidation_fee_bps: 50u32,
+        risk_policy: test_risk_policy(500_000_000_000, 2_000_000_000_000, 100),
+    })?
+    // Trader 1 (small Short) + Trader 2 (large Long): at mark = u64.MAX, Trader 1 or 2 overflows!
+    let _ = v_atm.register_trader(1, "T1", "US", 600_000_000)?
+    let _ = v_atm.register_trader(2, "T2", "US", 50_000_000_000)?
+    let _ = v_atm.process_event(PerpEvent.SbeOrder {
+        now_secs: 10, timestamp_ns: 1_000,
+        raw_sbe_frame: enc_sbe_limit("S1", "T1", 1i32, blood_sbe.Side.Sell, 1_000_000u32, 10_000_000_000, blood_sbe.TimeInForce.Gtc, 1_000)?,
+    })?
+    let _ = v_atm.process_event(PerpEvent.SbeOrder {
+        now_secs: 11, timestamp_ns: 2_000,
+        raw_sbe_frame: enc_sbe_limit("L1", "T2", 1i32, blood_sbe.Side.Buy, 1_000_000u32, 10_000_000_000, blood_sbe.TimeInForce.Ioc, 2_000)?,
+    })?
+    // Trader 1 also rests an open order so we prove staged liquidation doesn't partially cancel it!
+    let _ = v_atm.process_event(PerpEvent.SbeOrder {
+        now_secs: 12, timestamp_ns: 3_000,
+        raw_sbe_frame: enc_sbe_limit("R1", "T1", 1i32, blood_sbe.Side.Buy, 50_000u32, 9_000_000_000, blood_sbe.TimeInForce.Gtc, 3_000)?,
+    })?
+    let _ = v_atm.process_event(PerpEvent.UpdateMarkPrice { mark_price: std.u64.MAX, timestamp_ns: 4_000 })?
+    let snap_before: VenueSnapshotHash = v_atm.snapshot_hash()
+    let sweep_res: Result<PerpStepOutput, Error> = try v_atm.process_event(PerpEvent.SweepLiquidations { timestamp_ns: 5_000 })
+    assert sweep_res is .Err(_)
+    // ZERO state mutated: snapshot hash, T1 position, T1 resting order, backstop OI all unchanged!
+    assert v_atm.snapshot_hash() == snap_before
+    assert v_atm.trader_position(1)?.qty == 1_000_000
+    assert v_atm.backstop_position().qty == 0
+    assert v_atm.verify_invariants()?.book.resting_orders == 1
+    assert verify_perp_genesis_replay(v_atm)?.bit_for_bit_identical
+}
+
+test "regression [F5]: SBE ExecutionReport >1024 fill chunking & CashVenue ITCH MoldUDP64 >4096 message chunking" {
+    // A. PerpVenue: >1,024 fills chunk cleanly into multiple valid ExecutionReportSbe frames (1024 + 1)!
+    let v: PerpVenue = PerpVenue.new(PerpVenueConfig {
+        symbol: "BTC-PERP",
+        market_spec: test_perp_spec()?,
+        maker_fee_bps: 2u32,
+        initial_mark_price: 100_000_000,
+        initial_insurance_fund: 10_000_000_000,
+        liquidation_fee_bps: 50u32,
+        risk_policy: test_risk_policy(500_000_000_000, 2_000_000_000_000, 5_000),
+    })?
+    let fill_px: blood_sbe.Decimal64 = price_scaled_to_decimal64(100_000_000)?
+    let big_fills: Vec<blood_sbe.FillEntry> = Vec.with_capacity(1_025)
+    for i in 0..1_025 {
+        big_fills.push(blood_sbe.FillEntry {
+            fill_px,
+            fill_qty: 1_000u32,
+            fill_exec_id: i + 1,
+        })
+    }
+    let chunked_reps: Vec<Vec<u8>> = []
+    emit_taker_exec_reports(
+        mut v,
+        42,
+        "SWEEP-1025",
+        1i32,
+        blood_sbe.Side.Buy,
+        1_025_000,
+        1_025_000,
+        0,
+        100_000_000,
+        99_999,
+        big_fills,
+        mut chunked_reps,
+    )?
+    assert chunked_reps.len() == 2
+    let .ExecutionReport(t_chunk1) = (blood_sbe.decode_sbe_message(chunked_reps[0]) catch { _ => fail Error.WireDecodeFailed }) else {
+        fail Error.InvariantViolation
+    }
+    let .ExecutionReport(t_chunk2) = (blood_sbe.decode_sbe_message(chunked_reps[1]) catch { _ => fail Error.WireDecodeFailed }) else {
+        fail Error.InvariantViolation
+    }
+    assert t_chunk1.fills.len() == 1_024
+    assert t_chunk1.ord_status == blood_sbe.OrdStatus.PartiallyFilled
+    assert t_chunk1.cum_qty == 1_024_000u32
+    assert t_chunk1.leaves_qty == 1_000u32
+    assert t_chunk2.fills.len() == 1
+    assert t_chunk2.ord_status == blood_sbe.OrdStatus.Filled
+    assert t_chunk2.cum_qty == 1_025_000u32
+    assert t_chunk2.leaves_qty == 0u32
+    assert v.verify_invariants()?.sbe_frames_verified == 2
+
+    // B. CashVenue: >4,096 ITCH messages chunk cleanly into multiple valid MoldUDP64 packets via finalize_cash_step!
+    let cv: CashVenue = test_cash_venue(5_000_000_000, 5_000_000_000, 100)?
+    let msgs: Vec<blood_itch.ItchMessage> = Vec.with_capacity(4_100)
+    let hdr: blood_itch.ItchHeader = blood_itch.ItchHeader {
+        stock_locate: 1u16,
+        tracking_number: 1u16,
+        timestamp_ns: 1_000,
+    }
+    for i in 0..4_100 {
+        msgs.push(blood_itch.ItchMessage.OrderExecuted(blood_itch.OrderExecuted {
+            header: hdr,
+            order_ref: i + 1,
+            executed_shares: 1u32,
+            match_number: i + 1,
+        }))
+    }
+    let step_out: CashStepOutput = finalize_cash_step(mut cv, 1, move [], msgs, 4_100, 4_100, false)?
+    assert step_out.moldudp64_packets.len() == 2
+    assert cv.itch_seq == 4_101
+    let p1: blood_itch.MoldUdp64Packet = blood_itch.parse_moldudp64_packet(step_out.moldudp64_packets[0]) catch { _ => fail Error.WireDecodeFailed }
+    let p2: blood_itch.MoldUdp64Packet = blood_itch.parse_moldudp64_packet(step_out.moldudp64_packets[1]) catch { _ => fail Error.WireDecodeFailed }
+    assert p1.sequence_number == 1 && p1.messages.len() == 4_096
+    assert p2.sequence_number == 4_097 && p2.messages.len() == 4
+    assert cv.verify_invariants()?.itch_packets_verified == 2
+}
+
+test "regression [F6+F7]: CME MDP 3.0 exact New/Change/Delete level-2 deltas & register_trader(u64.MAX) overflow" {
+    let v: PerpVenue = test_perp_venue(100_000_000)?
+    // F7: register_trader(u64.MAX) returns Error.Overflow cleanly without trapping!
+    assert (try v.register_trader(std.u64.MAX, "MAX", "US", 0)) == .Err(Error.Overflow)
+    assert (try trader_quote_acct_id(std.u64.MAX)) == .Err(Error.Overflow)
+    assert (try trader_base_acct_id(std.u64.MAX)) == .Err(Error.Overflow)
+
+    let _ = v.register_trader(1, "A", "US", 50_000_000_000)?
+
+    // 1. Post Bid level 1 @ $100 -> New level 1
+    let s1: PerpStepOutput = v.process_event(PerpEvent.SbeOrder {
+        now_secs: 10, timestamp_ns: 1_000,
+        raw_sbe_frame: enc_sbe_limit("B100", "A", 1i32, blood_sbe.Side.Buy, 100_000u32, 100_000_000, blood_sbe.TimeInForce.Gtc, 1_000)?,
+    })?
+    let .MDIncrementalRefreshBook(md1) = (blood_sbe.decode_sbe_message(s1.md_refresh) catch { _ => fail Error.WireDecodeFailed }) else {
+        fail Error.InvariantViolation
+    }
+    assert md1.entries.len() == 1
+    assert md1.entries[0].update_action == blood_sbe.MDUpdateAction.New
+    assert md1.entries[0].price_level == 1u8
+    assert md1.entries[0].entry_type == blood_sbe.MDEntryType.Bid
+
+    // 2. Post Bid level 2 @ $99 -> New level 2
+    let s2: PerpStepOutput = v.process_event(PerpEvent.SbeOrder {
+        now_secs: 11, timestamp_ns: 2_000,
+        raw_sbe_frame: enc_sbe_limit("B99", "A", 1i32, blood_sbe.Side.Buy, 200_000u32, 99_000_000, blood_sbe.TimeInForce.Gtc, 2_000)?,
+    })?
+    let .ExecutionReport(er2) = (blood_sbe.decode_sbe_message(s2.exec_reports[0]) catch { _ => fail Error.WireDecodeFailed }) else {
+        fail Error.InvariantViolation
+    }
+    let .MDIncrementalRefreshBook(md2) = (blood_sbe.decode_sbe_message(s2.md_refresh) catch { _ => fail Error.WireDecodeFailed }) else {
+        fail Error.InvariantViolation
+    }
+    assert md2.entries.len() == 1
+    assert md2.entries[0].update_action == blood_sbe.MDUpdateAction.New
+    assert md2.entries[0].price_level == 2u8
+
+    // 3. Add qty at Bid level 1 @ $100 -> Change level 1
+    let s3: PerpStepOutput = v.process_event(PerpEvent.SbeOrder {
+        now_secs: 12, timestamp_ns: 3_000,
+        raw_sbe_frame: enc_sbe_limit("B100B", "A", 1i32, blood_sbe.Side.Buy, 50_000u32, 100_000_000, blood_sbe.TimeInForce.Gtc, 3_000)?,
+    })?
+    let .MDIncrementalRefreshBook(md3) = (blood_sbe.decode_sbe_message(s3.md_refresh) catch { _ => fail Error.WireDecodeFailed }) else {
+        fail Error.InvariantViolation
+    }
+    assert md3.entries.len() == 1
+    assert md3.entries[0].update_action == blood_sbe.MDUpdateAction.Change
+    assert md3.entries[0].price_level == 1u8
+
+    // 4. Cancel $99 bid -> emits exact Delete at price_level == 2!
+    let s4: PerpStepOutput = v.process_event(PerpEvent.CancelOrder {
+        trader_id: 1,
+        order_id: er2.order_id,
+        timestamp_ns: 4_000,
+    })?
+    let .MDIncrementalRefreshBook(md4) = (blood_sbe.decode_sbe_message(s4.md_refresh) catch { _ => fail Error.WireDecodeFailed }) else {
+        fail Error.InvariantViolation
+    }
+    assert md4.entries.len() == 1
+    assert md4.entries[0].update_action == blood_sbe.MDUpdateAction.Delete
+    assert md4.entries[0].price_level == 2u8
+    assert md4.entries[0].entry_type == blood_sbe.MDEntryType.Bid
+    assert verify_perp_genesis_replay(v)?.bit_for_bit_identical
+}
+
+test "regression [F8+F9]: unfilled IOC exposure non-bypass, canceled order no false RISK_LIMIT & OUCH 5.0 MinQty/PostOnly/Cancel/Replace" {
+    // A. CashVenue: unfilled IOC Sell CANNOT grant fake offsetting exposure, and canceled Bid frees exposure!
+    let cv: CashVenue = test_cash_venue(500_000_000, 100_000_000, 100)?
+    let _ = cv.register_trader(1, "US", 500_000_000, 500)?
+    let _ = cv.register_trader(2, "US", 500_000_000, 500)?
+
+    // Unfilled IOC Sell of $80 ($80 = 80_000_000) on empty book does NOT create -$80 fake exposure!
+    let s_ioc_s: CashStepOutput = cv.process_event(CashEvent {
+        trader_id: 1, now_secs: 10, timestamp_ns: 1_000,
+        raw_ouch_frame: enc_ouch_enter(1u32, blood_ouch.Side.Sell, 80u32, "AAPL", 1_000_000, blood_ouch.TimeInForce.ImmediateOrCancel, blood_ouch.Display.Visible, "IOC-S", [])?,
+    })?
+    assert !s_ioc_s.rejected && s_ioc_s.fill_count == 0
+    // Resting Buy $80 succeeds; 2nd Buy $80 MUST fail RISK_LIMIT (not bypassed by unfilled IOC Sell)!
+    let s_b1: CashStepOutput = cv.process_event(CashEvent {
+        trader_id: 1, now_secs: 11, timestamp_ns: 2_000,
+        raw_ouch_frame: enc_ouch_enter(2u32, blood_ouch.Side.Buy, 80u32, "AAPL", 1_000_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "B1", [])?,
+    })?
+    assert !s_b1.rejected
+    let s_b2: CashStepOutput = cv.process_event(CashEvent {
+        trader_id: 1, now_secs: 12, timestamp_ns: 3_000,
+        raw_ouch_frame: enc_ouch_enter(3u32, blood_ouch.Side.Buy, 80u32, "AAPL", 1_000_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "B2", [])?,
+    })?
+    assert s_b2.rejected
+    // Cancel resting Buy $80 -> subsequent Buy $80 MUST succeed (no stale exposure causing false RISK_LIMIT)!
+    let _ = cv.process_event(CashEvent {
+        trader_id: 1, now_secs: 13, timestamp_ns: 4_000,
+        raw_ouch_frame: enc_ouch_cancel(2u32, 0u32)?,
+    })?
+    let s_b3: CashStepOutput = cv.process_event(CashEvent {
+        trader_id: 1, now_secs: 14, timestamp_ns: 5_000,
+        raw_ouch_frame: enc_ouch_enter(4u32, blood_ouch.Side.Buy, 80u32, "AAPL", 1_000_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "B3", [])?,
+    })?
+    assert !s_b3.rejected
+    let _ = cv.process_event(CashEvent {
+        trader_id: 1, now_secs: 15, timestamp_ns: 6_000,
+        raw_ouch_frame: enc_ouch_cancel(4u32, 0u32)?,
+    })?
+
+    // B. PerpVenue: unfilled IOC Sell CANNOT offset exposure, and canceled Bid frees exposure!
+    let pv: PerpVenue = PerpVenue.new(PerpVenueConfig {
+        symbol: "BTC-PERP",
+        market_spec: test_perp_spec()?,
+        maker_fee_bps: 2u32,
+        initial_mark_price: 65_000_000_000,
+        initial_insurance_fund: 100_000_000_000,
+        liquidation_fee_bps: 50u32,
+        risk_policy: test_risk_policy(500_000_000_000, 100_000_000_000, 100),
+    })?
+    let _ = pv.register_trader(1, "T1", "US", 500_000_000_000)?
+    let _ = pv.process_event(PerpEvent.SbeOrder {
+        now_secs: 10, timestamp_ns: 1_000,
+        raw_sbe_frame: enc_sbe_limit("P-IOC-S", "T1", 1i32, blood_sbe.Side.Sell, 1_000_000u32, 65_000_000_000, blood_sbe.TimeInForce.Ioc, 1_000)?,
+    })?
+    let sp1: PerpStepOutput = pv.process_event(PerpEvent.SbeOrder {
+        now_secs: 11, timestamp_ns: 2_000,
+        raw_sbe_frame: enc_sbe_limit("P-B1", "T1", 1i32, blood_sbe.Side.Buy, 1_000_000u32, 65_000_000_000, blood_sbe.TimeInForce.Gtc, 2_000)?,
+    })?
+    assert !sp1.rejected
+    let .ExecutionReport(erp1) = (blood_sbe.decode_sbe_message(sp1.exec_reports[0]) catch { _ => fail Error.WireDecodeFailed }) else {
+        fail Error.InvariantViolation
+    }
+    let sp2: PerpStepOutput = pv.process_event(PerpEvent.SbeOrder {
+        now_secs: 12, timestamp_ns: 3_000,
+        raw_sbe_frame: enc_sbe_limit("P-B2", "T1", 1i32, blood_sbe.Side.Buy, 1_000_000u32, 65_000_000_000, blood_sbe.TimeInForce.Gtc, 3_000)?,
+    })?
+    assert sp2.rejected
+    let _ = pv.process_event(PerpEvent.CancelOrder { trader_id: 1, order_id: erp1.order_id, timestamp_ns: 4_000 })?
+    let sp3: PerpStepOutput = pv.process_event(PerpEvent.SbeOrder {
+        now_secs: 13, timestamp_ns: 5_000,
+        raw_sbe_frame: enc_sbe_limit("P-B3", "T1", 1i32, blood_sbe.Side.Buy, 1_000_000u32, 65_000_000_000, blood_sbe.TimeInForce.Gtc, 5_000)?,
+    })?
+    assert !sp3.rejected
+
+    // C. OUCH 5.0 MinQty, PostOnly, Unsupported Appendages, Cancel(500) no-op & Replace semantics!
+    let v: CashVenue = test_cash_venue(5_000_000_000, 5_000_000_000, 100)?
+    let _ = v.register_trader(1, "US", 5_000_000_000, 500)?
+    let _ = v.register_trader(2, "US", 5_000_000_000, 500)?
+
+    // Maker posts Ask 10 @ $100
+    let _ = v.process_event(CashEvent {
+        trader_id: 1, now_secs: 100, timestamp_ns: 1_000,
+        raw_ouch_frame: enc_ouch_enter(10u32, blood_ouch.Side.Sell, 10u32, "AAPL", 1_000_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "ASK-10", [])?,
+    })?
+
+    // 1. MinQty(15) on IOC Buy 20 when only 10 available -> 0 fills, canceled cleanly!
+    let mq15: Vec<u8> = blood_ouch.encode_appendages([blood_ouch.Appendage.MinQty(15u32)]) catch { _ => fail Error.WireEncodeFailed }
+    let s_mq_fail: CashStepOutput = v.process_event(CashEvent {
+        trader_id: 2, now_secs: 101, timestamp_ns: 2_000,
+        raw_ouch_frame: enc_ouch_enter(20u32, blood_ouch.Side.Buy, 20u32, "AAPL", 1_000_000, blood_ouch.TimeInForce.ImmediateOrCancel, blood_ouch.Display.Visible, "MQ-FAIL", mq15)?,
+    })?
+    assert s_mq_fail.rejected && s_mq_fail.fill_count == 0
+    assert v.l2_snapshot(5).asks[0].total_qty == 10
+
+    // 2. MinQty(8) on IOC Buy 20 when 10 available -> fills 10 (>= 8), cancels 10!
+    let mq8: Vec<u8> = blood_ouch.encode_appendages([blood_ouch.Appendage.MinQty(8u32)]) catch { _ => fail Error.WireEncodeFailed }
+    let s_mq_ok: CashStepOutput = v.process_event(CashEvent {
+        trader_id: 2, now_secs: 102, timestamp_ns: 3_000,
+        raw_ouch_frame: enc_ouch_enter(21u32, blood_ouch.Side.Buy, 20u32, "AAPL", 1_000_000, blood_ouch.TimeInForce.ImmediateOrCancel, blood_ouch.Display.Visible, "MQ-OK", mq8)?,
+    })?
+    assert !s_mq_ok.rejected && s_mq_ok.total_filled_shares == 10
+
+    // 3. PostOnly ('P' on tag 11): crossing PostOnly rejects with CancelReason.PostOnlyCancel; non-crossing rests!
+    let _ = v.process_event(CashEvent {
+        trader_id: 1, now_secs: 103, timestamp_ns: 4_000,
+        raw_ouch_frame: enc_ouch_enter(11u32, blood_ouch.Side.Sell, 100u32, "AAPL", 1_000_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "ASK-100", [])?,
+    })?
+    let po_app: Vec<u8> = blood_ouch.encode_appendages([blood_ouch.Appendage.Raw { tag: OUCH_TAG_POST_ONLY, value: ['P'] }]) catch {
+        _ => fail Error.WireEncodeFailed
+    }
+    let s_po_cross: CashStepOutput = v.process_event(CashEvent {
+        trader_id: 2, now_secs: 104, timestamp_ns: 5_000,
+        raw_ouch_frame: enc_ouch_enter(22u32, blood_ouch.Side.Buy, 10u32, "AAPL", 1_000_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "PO-X", po_app)?,
+    })?
+    assert s_po_cross.rejected && s_po_cross.fill_count == 0
+    let .Canceled(po_c) = (blood_ouch.parse_outbound(s_po_cross.ouch_outbound[0].raw_frame) catch { _ => fail Error.WireDecodeFailed }) else {
+        fail Error.InvariantViolation
+    }
+    assert po_c.reason == blood_ouch.CancelReason.PostOnlyCancel
+
+    let s_po_rest: CashStepOutput = v.process_event(CashEvent {
+        trader_id: 2, now_secs: 105, timestamp_ns: 6_000,
+        raw_ouch_frame: enc_ouch_enter(23u32, blood_ouch.Side.Buy, 100u32, "AAPL", 990_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "PO-OK", po_app)?,
+    })?
+    assert !s_po_rest.rejected && v.l2_snapshot(5).bids[0].total_qty == 100
+
+    // 4. Unsupported appendage (MaxFloor) rejected cleanly BEFORE matching!
+    let bad_app: Vec<u8> = blood_ouch.encode_appendages([blood_ouch.Appendage.MaxFloor(5u32)]) catch {
+        _ => fail Error.WireEncodeFailed
+    }
+    let s_bad_app: CashStepOutput = v.process_event(CashEvent {
+        trader_id: 2, now_secs: 106, timestamp_ns: 7_000,
+        raw_ouch_frame: enc_ouch_enter(24u32, blood_ouch.Side.Buy, 10u32, "AAPL", 1_000_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "BAD-APP", bad_app)?,
+    })?
+    assert s_bad_app.rejected && s_bad_app.fill_count == 0
+
+    // 5. OUCH Cancel(500) on 100-share open order -> NO-OP (order untouched with full 100 shares & hold)!
+    let s_noop: CashStepOutput = v.process_event(CashEvent {
+        trader_id: 2, now_secs: 107, timestamp_ns: 8_000,
+        raw_ouch_frame: enc_ouch_cancel(23u32, 500u32)?,
+    })?
+    assert !s_noop.rejected && s_noop.ouch_outbound.is_empty()
+    assert v.l2_snapshot(5).bids[0].total_qty == 100
+
+    // 6. Partial fill 30 on Bid 100 -> cum_executed=30, open=70.
+    //    Replace(qty=80) -> new_open = 80 - 30 = 50, emits OutboundMessage.Replaced (NOT Canceled+Accepted)!
+    //    Replace(qty=25 <= cum_executed=30) -> cancels remaining open 50 cleanly!
+    let _ = v.process_event(CashEvent {
+        trader_id: 1, now_secs: 108, timestamp_ns: 9_000,
+        raw_ouch_frame: enc_ouch_enter(12u32, blood_ouch.Side.Sell, 30u32, "AAPL", 990_000, blood_ouch.TimeInForce.ImmediateOrCancel, blood_ouch.Display.Visible, "HIT-30", [])?,
+    })?
+    assert v.l2_snapshot(5).bids[0].total_qty == 70
+    let s_rep1: CashStepOutput = v.process_event(CashEvent {
+        trader_id: 2, now_secs: 109, timestamp_ns: 10_000,
+        raw_ouch_frame: enc_ouch_replace(23u32, 25u32, 80u32, 995_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "REP-80")?,
+    })?
+    assert !s_rep1.rejected && s_rep1.ouch_outbound.len() == 1
+    let .Replaced(r1) = (blood_ouch.parse_outbound(s_rep1.ouch_outbound[0].raw_frame) catch { _ => fail Error.WireDecodeFailed }) else {
+        fail Error.InvariantViolation
+    }
+    assert r1.orig_user_ref_num == 23u32 && r1.new_user_ref_num == 25u32 && r1.quantity == 50u32
+    assert v.l2_snapshot(5).bids[0].total_qty == 50
+    let s_rep_zero: CashStepOutput = v.process_event(CashEvent {
+        trader_id: 2, now_secs: 110, timestamp_ns: 11_000,
+        raw_ouch_frame: enc_ouch_replace(25u32, 26u32, 25u32, 995_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "REP-25")?,
+    })?
+    assert !s_rep_zero.rejected
+    assert v.l2_snapshot(5).bids.is_empty()
+    assert v.trader_quote_account(2)?.debits_pending == blood_ledger.U128_ZERO
+
+    assert verify_cash_genesis_replay(v)?.bit_for_bit_identical
+}
+
+test "regression [F10+F11+F12]: RegistrationClosed, failed events never poison replay, resting-order owner & wire frame tamper caught" {
+    // A. CashVenue: RegistrationClosed, failed event non-poisoning, resting trader_id tamper, recorded OUCH frame tamper!
+    let cv: CashVenue = test_cash_venue(5_000_000_000, 5_000_000_000, 100)?
+    let _ = cv.register_trader(1, "US", 5_000_000_000, 500)?
+    let _ = cv.register_trader(2, "US", 5_000_000_000, 500)?
+    let _ = cv.process_event(CashEvent {
+        trader_id: 1, now_secs: 10, timestamp_ns: 1_000,
+        raw_ouch_frame: enc_ouch_enter(1u32, blood_ouch.Side.Buy, 10u32, "AAPL", 1_000_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "B1", [])?,
+    })?
+    // F11: post-trading register_trader returns RegistrationClosed!
+    assert (try cv.register_trader(3, "US", 1_000, 10)) == .Err(Error.RegistrationClosed)
+    // F10: failed Err(...) events do NOT poison replay!
+    assert (try cv.process_event(CashEvent { trader_id: 99, now_secs: 11, timestamp_ns: 2_000, raw_ouch_frame: [] })) == .Err(Error.UnknownTrader)
+    assert (try cv.process_event(CashEvent { trader_id: 1, now_secs: 11, timestamp_ns: 2_000, raw_ouch_frame: [0xFFu8] })) == .Err(Error.WireDecodeFailed)
+    assert verify_cash_genesis_replay(cv)?.bit_for_bit_identical
+
+    // F12a: resting-order trader_id tamper caught by verify_invariants AND snapshot_hash!
+    let orig_ord: CashActiveOrder = cv.active_orders.lookup(1) ?? fail Error.InvariantViolation
+    let snap_clean_c: VenueSnapshotHash = cv.snapshot_hash()
+    cv.active_orders.insert(1, CashActiveOrder { trader_id: 2, cl_ord_id: "B1", ..orig_ord })
+    assert cv.snapshot_hash().positions_digest != snap_clean_c.positions_digest
+    assert (try cv.verify_invariants()) == .Err(Error.InvariantViolation)
+    cv.active_orders.insert(1, CashActiveOrder { cl_ord_id: "B1", ..orig_ord })
+
+    // F12b: tampering recorded OUCH frame bytes (with another valid OUCH frame!) caught by recomputed replay digest!
+    let fake_ouch: Vec<u8> = blood_ouch.encode_outbound(blood_ouch.OutboundMessage.Rejected(blood_ouch.OrderRejected {
+        timestamp_ns: 9_999,
+        user_ref_num: 1u32,
+        reason: OUCH_REJECT_INVALID_ORDER,
+        cl_ord_id: "TAMPER",
+        appendages: [],
+    })) catch { _ => fail Error.WireEncodeFailed }
+    let orig_frame_c: Vec<u8> = clone_bytes(cv.emitted_ouch[0].raw_frame)
+    cv.emitted_ouch[0] = RoutedOuchFrame { trader_id: 1, raw_frame: fake_ouch }
+    assert (try verify_cash_genesis_replay(cv)) == .Err(Error.ReplayMismatch)
+    cv.emitted_ouch[0] = RoutedOuchFrame { trader_id: 1, raw_frame: orig_frame_c }
+    assert verify_cash_genesis_replay(cv)?.bit_for_bit_identical
+
+    // B. PerpVenue: RegistrationClosed, failed event (bad Decimal64 exponent) non-poisoning,
+    //    resting trader_id tamper, and recorded SBE frame tamper caught by recomputed replay digest!
+    let pv: PerpVenue = test_perp_venue(65_000_000_000)?
+    let _ = pv.register_trader(1, "A", "US", 50_000_000_000)?
+    let _ = pv.register_trader(2, "B", "US", 50_000_000_000)?
+    let _ = pv.process_event(PerpEvent.SbeOrder {
+        now_secs: 10, timestamp_ns: 1_000,
+        raw_sbe_frame: enc_sbe_limit("O1", "A", 1i32, blood_sbe.Side.Buy, 100_000u32, 60_000_000_000, blood_sbe.TimeInForce.Gtc, 1_000)?,
+    })?
+    // F11: post-trading register_trader returns RegistrationClosed!
+    assert (try pv.register_trader(3, "C", "US", 1_000)) == .Err(Error.RegistrationClosed)
+    // F10: invalid Decimal64 exponent (-7) fails inside handle_sbe_order WITHOUT poisoning event_log or replay!
+    let bad_dec_sbe: Vec<u8> = blood_sbe.encode_sbe_message(blood_sbe.SbeMessage.NewOrderSingle(blood_sbe.NewOrderSingleSbe {
+        cl_ord_id: "BAD-DEC",
+        account: "A",
+        security_id: 1i32,
+        side: blood_sbe.Side.Buy,
+        ord_type: blood_sbe.OrdType.Limit,
+        time_in_force: blood_sbe.TimeInForce.Gtc,
+        order_qty: 100_000u32,
+        price: .Some(blood_sbe.Decimal64 { mantissa: 100i64, exponent: -7i8 }),
+        transact_time_ns: 2_000,
+        text: "",
+    })) catch { _ => fail Error.WireEncodeFailed }
+    assert (try pv.process_event(PerpEvent.SbeOrder { now_secs: 11, timestamp_ns: 2_000, raw_sbe_frame: bad_dec_sbe })) == .Err(Error.InvalidOrder)
+    assert verify_perp_genesis_replay(pv)?.bit_for_bit_identical
+
+    // F12a: resting-order trader_id tamper caught by verify_invariants AND snapshot_hash!
+    let orig_pord: PerpActiveOrder = pv.active_orders.lookup(1) ?? fail Error.InvariantViolation
+    let snap_clean_p: VenueSnapshotHash = pv.snapshot_hash()
+    pv.active_orders.insert(1, PerpActiveOrder { trader_id: 2, cl_ord_id: "O1", ..orig_pord })
+    assert pv.snapshot_hash().positions_digest != snap_clean_p.positions_digest
+    assert (try pv.verify_invariants()) == .Err(Error.InvariantViolation)
+    pv.active_orders.insert(1, PerpActiveOrder { cl_ord_id: "O1", ..orig_pord })
+
+    // F12b: tampering recorded SBE frame bytes (with another valid SBE frame!) caught by recomputed replay digest!
+    let fake_sbe: Vec<u8> = blood_sbe.encode_sbe_message(blood_sbe.SbeMessage.ExecutionReport(blood_sbe.ExecutionReportSbe {
+        order_id: 999,
+        exec_id: 999,
+        cl_ord_id: "TAMPER",
+        security_id: 1i32,
+        side: blood_sbe.Side.Buy,
+        exec_type: blood_sbe.ExecType.Rejected,
+        ord_status: blood_sbe.OrdStatus.Rejected,
+        last_qty: 0u32,
+        leaves_qty: 0u32,
+        cum_qty: 0u32,
+        last_px: .None,
+        transact_time_ns: 9_999,
+        fills: [],
+        reject_reason: "TAMPER",
+    })) catch { _ => fail Error.WireEncodeFailed }
+    let orig_sbe: Vec<u8> = clone_bytes(pv.emitted_sbe[0])
+    pv.emitted_sbe[0] = fake_sbe
+    assert (try verify_perp_genesis_replay(pv)) == .Err(Error.ReplayMismatch)
+    pv.emitted_sbe[0] = orig_sbe
+    assert verify_perp_genesis_replay(pv)?.bit_for_bit_identical
+}
+
+
+test "regression [boundaries]: OUCH appendages, Perp preflight boundaries, exact insurance depletion & full invariant fault injection" {
+    // 1. OUCH 5.0 appendage validation matrix & exact MinQty/Cancel/Replace/Crossing boundaries.
+    let v: CashVenue = test_cash_venue(5_000_000_000, 150_000_000, 200)?
+    let _ = v.register_trader(1, "US", 5_000_000_000, 500)?
+    let _ = v.register_trader(2, "US", 5_000_000_000, 500)?
+
+    // Trader 2 rests Bid 10 @ $100 and Trader 1 rests Ask 10 @ $110 (two-sided book for crossing & resting-notional tests).
+    let _ = v.process_event(CashEvent {
+        trader_id: 2, now_secs: 10, timestamp_ns: 1_000,
+        raw_ouch_frame: enc_ouch_enter(1u32, blood_ouch.Side.Buy, 10u32, "AAPL", 1_000_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "T2-BID", [])?,
+    })?
+    let _ = v.process_event(CashEvent {
+        trader_id: 1, now_secs: 11, timestamp_ns: 2_000,
+        raw_ouch_frame: enc_ouch_enter(1u32, blood_ouch.Side.Sell, 10u32, "AAPL", 1_100_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "T1-ASK", [])?,
+    })?
+
+    // Invalid appendages: MinQty(0), MinQty > qty, duplicate MinQty, PostOnly 'X', PostOnly len 2, dup PostOnly, unknown Raw tag, PostOnly+IOC, PostOnly+MinQty.
+    let mq0: Vec<u8> = blood_ouch.encode_appendages([blood_ouch.Appendage.MinQty(0u32)]) catch { _ => fail Error.WireEncodeFailed }
+    let mq_hi: Vec<u8> = blood_ouch.encode_appendages([blood_ouch.Appendage.MinQty(11u32)]) catch { _ => fail Error.WireEncodeFailed }
+    let mq_dup: Vec<u8> = blood_ouch.encode_appendages([blood_ouch.Appendage.MinQty(2u32), blood_ouch.Appendage.MinQty(3u32)]) catch { _ => fail Error.WireEncodeFailed }
+    let po_x: Vec<u8> = blood_ouch.encode_appendages([blood_ouch.Appendage.Raw { tag: OUCH_TAG_POST_ONLY, value: ['X'] }]) catch { _ => fail Error.WireEncodeFailed }
+    let po_len2: Vec<u8> = blood_ouch.encode_appendages([blood_ouch.Appendage.Raw { tag: OUCH_TAG_POST_ONLY, value: ['P', 'P'] }]) catch { _ => fail Error.WireEncodeFailed }
+    let po_dup: Vec<u8> = blood_ouch.encode_appendages([
+        blood_ouch.Appendage.Raw { tag: OUCH_TAG_POST_ONLY, value: ['P'] },
+        blood_ouch.Appendage.Raw { tag: OUCH_TAG_POST_ONLY, value: ['N'] },
+    ]) catch { _ => fail Error.WireEncodeFailed }
+    let raw_unk: Vec<u8> = blood_ouch.encode_appendages([blood_ouch.Appendage.Raw { tag: 99u8, value: ['P'] }]) catch { _ => fail Error.WireEncodeFailed }
+    let po_p: Vec<u8> = blood_ouch.encode_appendages([blood_ouch.Appendage.Raw { tag: OUCH_TAG_POST_ONLY, value: ['P'] }]) catch { _ => fail Error.WireEncodeFailed }
+    let po_n: Vec<u8> = blood_ouch.encode_appendages([blood_ouch.Appendage.Raw { tag: OUCH_TAG_POST_ONLY, value: ['N'] }]) catch { _ => fail Error.WireEncodeFailed }
+    let po_mq: Vec<u8> = blood_ouch.encode_appendages([
+        blood_ouch.Appendage.Raw { tag: OUCH_TAG_POST_ONLY, value: ['P'] },
+        blood_ouch.Appendage.MinQty(2u32),
+    ]) catch { _ => fail Error.WireEncodeFailed }
+
+    let bad_apps: Vec<Vec<u8>> = [mq0, mq_hi, mq_dup, po_x, po_len2, po_dup, raw_unk, po_mq]
+    for i in 0..bad_apps.len() {
+        let tif_b: blood_ouch.TimeInForce = if i < 3 {
+            blood_ouch.TimeInForce.ImmediateOrCancel
+        } else {
+            blood_ouch.TimeInForce.Day
+        }
+        let s: CashStepOutput = v.process_event(CashEvent {
+            trader_id: 2, now_secs: 12, timestamp_ns: 3_000 + i,
+            raw_ouch_frame: enc_ouch_enter((100 + i).to_u32(), blood_ouch.Side.Buy, 5u32, "AAPL", 1_100_000, tif_b, blood_ouch.Display.Visible, "BA-$i", bad_apps[i])?,
+        })?
+        assert s.rejected && s.fill_count == 0
+    }
+    let s_po_ioc: CashStepOutput = v.process_event(CashEvent {
+        trader_id: 2, now_secs: 12, timestamp_ns: 3_100,
+        raw_ouch_frame: enc_ouch_enter(120u32, blood_ouch.Side.Buy, 5u32, "AAPL", 1_000_000, blood_ouch.TimeInForce.ImmediateOrCancel, blood_ouch.Display.Visible, "PO-IOC", po_p)?,
+    })?
+    assert s_po_ioc.rejected
+
+    // PostOnly 'N' is allowed and crosses normally!
+    let s_pon: CashStepOutput = v.process_event(CashEvent {
+        trader_id: 2, now_secs: 13, timestamp_ns: 3_200,
+        raw_ouch_frame: enc_ouch_enter(121u32, blood_ouch.Side.Buy, 2u32, "AAPL", 1_100_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "PO-N", po_n)?,
+    })?
+    assert !s_pon.rejected && s_pon.total_filled_shares == 2
+
+    // Exact Sell crossing at best_bid (1_000_000) with IOC MinQty == exec_qty (10 == 10, qty 12) fills 10!
+    let mq10: Vec<u8> = blood_ouch.encode_appendages([blood_ouch.Appendage.MinQty(10u32)]) catch { _ => fail Error.WireEncodeFailed }
+    let s_sell_eq: CashStepOutput = v.process_event(CashEvent {
+        trader_id: 1, now_secs: 14, timestamp_ns: 3_300,
+        raw_ouch_frame: enc_ouch_enter(2u32, blood_ouch.Side.Sell, 12u32, "AAPL", 1_000_000, blood_ouch.TimeInForce.ImmediateOrCancel, blood_ouch.Display.Visible, "S-EQ", mq10)?,
+    })?
+    assert !s_sell_eq.rejected && s_sell_eq.total_filled_shares == 10
+
+    // Day/GTC MinQty: partial (exec=8, qty=10, min=5) rejected; exact full fill (exec=8, qty=8, min=5) accepted!
+    let mq5: Vec<u8> = blood_ouch.encode_appendages([blood_ouch.Appendage.MinQty(5u32)]) catch { _ => fail Error.WireEncodeFailed }
+    let s_day_part: CashStepOutput = v.process_event(CashEvent {
+        trader_id: 2, now_secs: 15, timestamp_ns: 3_400,
+        raw_ouch_frame: enc_ouch_enter(122u32, blood_ouch.Side.Buy, 10u32, "AAPL", 1_100_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "DAY-P", mq5)?,
+    })?
+    assert s_day_part.rejected
+    let s_day_full: CashStepOutput = v.process_event(CashEvent {
+        trader_id: 2, now_secs: 15, timestamp_ns: 3_500,
+        raw_ouch_frame: enc_ouch_enter(123u32, blood_ouch.Side.Buy, 8u32, "AAPL", 1_100_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "DAY-F", mq5)?,
+    })?
+    assert !s_day_full.rejected && s_day_full.total_filled_shares == 8
+
+    // Resting side notional isolation (trader 2 rests Bid 80 @ $100, trader 1 rests Bid 80 @ $100,
+    // trader 1 replaces Bid 80 -> 90 @ $100 within $150 cap, AND Cancel(exact remaining) is a no-op!).
+    let _ = v.process_event(CashEvent {
+        trader_id: 2, now_secs: 16, timestamp_ns: 4_000,
+        raw_ouch_frame: enc_ouch_enter(200u32, blood_ouch.Side.Buy, 80u32, "AAPL", 1_000_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "T2-B80", [])?,
+    })?
+    let _ = v.process_event(CashEvent {
+        trader_id: 1, now_secs: 16, timestamp_ns: 4_100,
+        raw_ouch_frame: enc_ouch_enter(201u32, blood_ouch.Side.Buy, 80u32, "AAPL", 1_000_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "T1-B80", [])?,
+    })?
+    // Cancel(exact 80) on 80-share open order -> NO-OP!
+    let s_ceq: CashStepOutput = v.process_event(CashEvent {
+        trader_id: 1, now_secs: 17, timestamp_ns: 4_200,
+        raw_ouch_frame: enc_ouch_cancel(201u32, 80u32)?,
+    })?
+    assert !s_ceq.rejected && s_ceq.ouch_outbound.is_empty()
+    // Replace(80 -> 90) succeeds because exclude_oid excludes old 80 (90 <= 150 cap, whereas 80 + 90 = 170 > 150)!
+    let s_rep_cap: CashStepOutput = v.process_event(CashEvent {
+        trader_id: 1, now_secs: 18, timestamp_ns: 4_300,
+        raw_ouch_frame: enc_ouch_replace(201u32, 202u32, 90u32, 1_000_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "T1-B90")?,
+    })?
+    assert !s_rep_cap.rejected
+
+    // 2. CashVenue verify_invariants fault-injection on every ownership & ledger-hold guard!
+    let cv_fi: CashVenue = test_cash_venue(5_000_000_000, 5_000_000_000, 100)?
+    let _ = cv_fi.register_trader(1, "US", 5_000_000_000, 500)?
+    let _ = cv_fi.register_trader(2, "US", 5_000_000_000, 500)?
+    let _ = cv_fi.process_event(CashEvent {
+        trader_id: 1, now_secs: 1, timestamp_ns: 10,
+        raw_ouch_frame: enc_ouch_enter(1u32, blood_ouch.Side.Buy, 10u32, "AAPL", 1_000_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "B1", [])?,
+    })?
+    let _ = cv_fi.process_event(CashEvent {
+        trader_id: 2, now_secs: 2, timestamp_ns: 20,
+        raw_ouch_frame: enc_ouch_enter(2u32, blood_ouch.Side.Sell, 10u32, "AAPL", 2_000_000, blood_ouch.TimeInForce.Day, blood_ouch.Display.Visible, "S1", [])?,
+    })?
+    let ob: CashActiveOrder = cv_fi.active_orders.lookup(1) ?? fail Error.InvariantViolation
+    let os: CashActiveOrder = cv_fi.active_orders.lookup(2) ?? fail Error.InvariantViolation
+
+    // Extra entry in user_ref_to_order -> count mismatch
+    cv_fi.user_ref_to_order.insert(999_999, 999)
+    assert (try cv_fi.verify_invariants()) == .Err(Error.InvariantViolation)
+    let _ = cv_fi.user_ref_to_order.remove(999_999)
+    // Wrong order_id mapped for user_ref -> mapped_oid mismatch
+    cv_fi.user_ref_to_order.insert(pack_trader_ref(1, 1u32), 2)
+    assert (try cv_fi.verify_invariants()) == .Err(Error.InvariantViolation)
+    cv_fi.user_ref_to_order.insert(pack_trader_ref(1, 1u32), 1)
+    // Corrupted side on active order -> book_ord.side mismatch
+    cv_fi.active_orders.insert(1, CashActiveOrder { side: blood_ouch.Side.Sell, cl_ord_id: "B1", ..ob })
+    assert (try cv_fi.verify_invariants()) == .Err(Error.InvariantViolation)
+    cv_fi.active_orders.insert(1, CashActiveOrder { cl_ord_id: "B1", ..ob })
+    // Swap pending_id of Buy order to Sell order's hold -> p_tx.amount mismatch
+    cv_fi.active_orders.insert(1, CashActiveOrder { pending_id: os.pending_id, cl_ord_id: "B1", ..ob })
+    assert (try cv_fi.verify_invariants()) == .Err(Error.InvariantViolation)
+    cv_fi.active_orders.insert(1, CashActiveOrder { cl_ord_id: "B1", ..ob })
+    // Post a pending transfer from trader 2 quote -> CASH_ESCROW_QUOTE of exact same amount and point Buy order (trader 1) to it -> debit_account_id mismatch!
+    let t2_q: blood_ledger.U128 = trader_quote_acct_id(2)?
+    let fake_q_hold: blood_ledger.Transfer = make_pending_hold(
+        mut cv_fi.clock,
+        t2_q,
+        blood_ledger.U128.from_u64(CASH_ESCROW_QUOTE_ID),
+        ob.held_amount,
+        CASH_LEDGER_QUOTE,
+    )?
+    cv_fi.ledger.post_transfer(fake_q_hold) catch { e => fail Error.LedgerError(e) }
+    // Even without corrupting active_orders, extra pending in CASH_ESCROW_QUOTE triggers sum_cash != esc_q.credits_pending!
+    assert (try cv_fi.verify_invariants()) == .Err(Error.InvariantViolation)
+    cv_fi.active_orders.insert(1, CashActiveOrder { pending_id: fake_q_hold.id, cl_ord_id: "B1", ..ob })
+    assert (try cv_fi.verify_invariants()) == .Err(Error.InvariantViolation)
+    // Void fake_q_hold and point Buy order to the VOIDED pending_id -> PendingStatus != Open!
+    let void_fake: blood_ledger.Transfer = make_void_pending(mut cv_fi.clock, fake_q_hold.id, CASH_LEDGER_QUOTE)?
+    cv_fi.ledger.post_transfer(void_fake) catch { e => fail Error.LedgerError(e) }
+    assert (try cv_fi.verify_invariants()) == .Err(Error.InvariantViolation)
+    cv_fi.active_orders.insert(1, CashActiveOrder { cl_ord_id: "B1", ..ob })
+    // Stray pending in CASH_ESCROW_BASE triggers sum_base != esc_b.credits_pending!
+    let t1_b: blood_ledger.U128 = trader_base_acct_id(1)?
+    let fake_b_hold: blood_ledger.Transfer = make_pending_hold(
+        mut cv_fi.clock,
+        t1_b,
+        blood_ledger.U128.from_u64(CASH_ESCROW_BASE_ID),
+        os.held_amount,
+        CASH_LEDGER_BASE,
+    )?
+    cv_fi.ledger.post_transfer(fake_b_hold) catch { e => fail Error.LedgerError(e) }
+    assert (try cv_fi.verify_invariants()) == .Err(Error.InvariantViolation)
+    cv_fi.active_orders.insert(2, CashActiveOrder { pending_id: fake_b_hold.id, cl_ord_id: "S1", ..os })
+    assert (try cv_fi.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    // 3. PerpVenue preflight boundaries, exact risk exposure sign, crossing Sell, GTC vs IOC remainder & empty md_refresh!
+    let pv: PerpVenue = PerpVenue.new(PerpVenueConfig {
+        symbol: "BTC-PERP",
+        market_spec: test_perp_spec()?,
+        maker_fee_bps: 2u32,
+        initial_mark_price: 100_000_000,
+        initial_insurance_fund: 10_000_000_000,
+        liquidation_fee_bps: 50u32,
+        risk_policy: test_risk_policy(500_000_000_000, 2_000_000_000_000, 200),
+    })?
+    let _ = pv.register_trader(1, "M", "US", 50_000_000_000)?
+    let _ = pv.register_trader(2, "T", "US", 6_000_000)?
+    let _ = pv.register_trader(3, "T24", "US", 24_000_000)?
+    let _ = pv.register_trader(4, "T30", "US", 30_000_000)?
+
+    // Resting Limit Buy @ $200 against $100 mark with $6 wallet: IM at $200 = $10 > $6 (IM at $100 = $5 <= $6) -> REJECTED!
+    let s_hi_lim: PerpStepOutput = pv.process_event(PerpEvent.SbeOrder {
+        now_secs: 10, timestamp_ns: 1_000,
+        raw_sbe_frame: enc_sbe_limit("HI-LIM", "T", 1i32, blood_sbe.Side.Buy, 1_000_000u32, 200_000_000, blood_sbe.TimeInForce.Gtc, 1_000)?,
+    })?
+    assert s_hi_lim.rejected
+
+    // Unfilled IOC order emits empty md_refresh!
+    let s_ioc_empty: PerpStepOutput = pv.process_event(PerpEvent.SbeOrder {
+        now_secs: 11, timestamp_ns: 1_500,
+        raw_sbe_frame: enc_sbe_limit("IOC-0", "M", 1i32, blood_sbe.Side.Buy, 100_000u32, 100_000_000, blood_sbe.TimeInForce.Ioc, 1_500)?,
+    })?
+    assert !s_ioc_empty.rejected && s_ioc_empty.md_refresh.is_empty()
+
+    // Maker rests Ask 1.0 BTC @ $120 and Bid 1.0 BTC @ $80 against $100 mark.
+    let _ = pv.process_event(PerpEvent.SbeOrder {
+        now_secs: 12, timestamp_ns: 2_000,
+        raw_sbe_frame: enc_sbe_limit("M-A120", "M", 1i32, blood_sbe.Side.Sell, 1_000_000u32, 120_000_000, blood_sbe.TimeInForce.Gtc, 2_000)?,
+    })?
+    let _ = pv.process_event(PerpEvent.SbeOrder {
+        now_secs: 12, timestamp_ns: 2_100,
+        raw_sbe_frame: enc_sbe_limit("M-B80", "M", 1i32, blood_sbe.Side.Buy, 1_000_000u32, 80_000_000, blood_sbe.TimeInForce.Gtc, 2_100)?,
+    })?
+
+    // Market FOK for exact 1.0 BTC with $24 wallet against $120 ask -> rejected with INSUFFICIENT_MARGIN (not skipped as FOK)!
+    let s_mfok_m: PerpStepOutput = pv.process_event(PerpEvent.SbeOrder {
+        now_secs: 13, timestamp_ns: 2_200,
+        raw_sbe_frame: enc_sbe_market_tif("MFOK-M", "T24", blood_sbe.Side.Buy, 1_000_000u32, blood_sbe.TimeInForce.Fok, 2_200)?,
+    })?
+    assert s_mfok_m.rejected
+    let .ExecutionReport(er_mfm) = (blood_sbe.decode_sbe_message(s_mfok_m.exec_reports[0]) catch { _ => fail Error.WireDecodeFailed }) else {
+        fail Error.InvariantViolation
+    }
+    assert er_mfm.reject_reason == "INSUFFICIENT_MARGIN"
+
+    // Crossing Limit Sell @ exact best_bid $80 with $24 wallet -> immediate -$20 loss leaves $3.96 < $5 IM -> REJECTED!
+    let s_csell: PerpStepOutput = pv.process_event(PerpEvent.SbeOrder {
+        now_secs: 14, timestamp_ns: 2_300,
+        raw_sbe_frame: enc_sbe_limit("C-S80", "T24", 1i32, blood_sbe.Side.Sell, 1_000_000u32, 80_000_000, blood_sbe.TimeInForce.Ioc, 2_300)?,
+    })?
+    assert s_csell.rejected
+
+    // Crossing Limit GTC Buy 2.0 BTC @ $120 with $30 wallet (fills 1.0 @ $120 leaving $9.94 equity ->
+    // resting 1.0 BTC remainder needs extra $6 IM -> total $11 > $9.94) -> REJECTED!
+    // Whereas same Crossing Limit IOC Buy 2.0 BTC @ $120 does NOT rest the 1.0 BTC remainder -> SUCCEEDS (fills 1.0 BTC)!
+    let s_gtc_rem: PerpStepOutput = pv.process_event(PerpEvent.SbeOrder {
+        now_secs: 15, timestamp_ns: 2_400,
+        raw_sbe_frame: enc_sbe_limit("GTC-R", "T30", 1i32, blood_sbe.Side.Buy, 2_000_000u32, 120_000_000, blood_sbe.TimeInForce.Gtc, 2_400)?,
+    })?
+    assert s_gtc_rem.rejected
+    let s_ioc_rem: PerpStepOutput = pv.process_event(PerpEvent.SbeOrder {
+        now_secs: 15, timestamp_ns: 2_500,
+        raw_sbe_frame: enc_sbe_limit("IOC-R", "T30", 1i32, blood_sbe.Side.Buy, 2_000_000u32, 120_000_000, blood_sbe.TimeInForce.Ioc, 2_500)?,
+    })?
+    assert !s_ioc_rem.rejected && s_ioc_rem.total_filled_qty == 1_000_000
+    // Verify exact positive signed net_exposure for Buyer T30 (120_000_000i64 > 0)!
+    assert pv.risk.net_exposure(4, 1) == 120_000_000i64
+
+    // 4. Exact Insurance Fund depletion (shortfall == ins_bal -> ins_bal == 0), backstop funding depletion,
+    //    exact zero post-PnL liquidation, and negative Insurance Fund fault injection!
+    let v_ex: PerpVenue = PerpVenue.new(PerpVenueConfig {
+        symbol: "BTC-PERP",
+        market_spec: test_perp_spec()?,
+        maker_fee_bps: 0u32,
+        initial_mark_price: 100_000_000,
+        initial_insurance_fund: 10_000_000,
+        liquidation_fee_bps: 0u32,
+        risk_policy: test_risk_policy(500_000_000_000, 2_000_000_000_000, 100),
+    })?
+    // Long L1 deposits $10.05 (taker fee 5 bps = $0.05 -> wallet = $10.00). At mark=$80, loss=$20 -> shortfall=$10 == ins_fund ($10)!
+    // Long L2 deposits $20.05 (taker fee $0.05 -> wallet = $20.00). At mark=$80, loss=$20 -> post_pnl_wallet == 0!
+    let _ = v_ex.register_trader(1, "L1", "US", 10_050_000)?
+    let _ = v_ex.register_trader(2, "L2", "US", 20_050_000)?
+    let _ = v_ex.register_trader(3, "S", "US", 500_000_000)?
+    let _ = v_ex.process_event(PerpEvent.SbeOrder {
+        now_secs: 10, timestamp_ns: 1_000,
+        raw_sbe_frame: enc_sbe_limit("S1", "S", 1i32, blood_sbe.Side.Sell, 2_000_000u32, 100_000_000, blood_sbe.TimeInForce.Gtc, 1_000)?,
+    })?
+    let _ = v_ex.process_event(PerpEvent.SbeOrder {
+        now_secs: 11, timestamp_ns: 2_000,
+        raw_sbe_frame: enc_sbe_limit("L1", "L1", 1i32, blood_sbe.Side.Buy, 1_000_000u32, 100_000_000, blood_sbe.TimeInForce.Ioc, 2_000)?,
+    })?
+    let _ = v_ex.process_event(PerpEvent.SbeOrder {
+        now_secs: 12, timestamp_ns: 3_000,
+        raw_sbe_frame: enc_sbe_limit("L2", "L2", 1i32, blood_sbe.Side.Buy, 1_000_000u32, 100_000_000, blood_sbe.TimeInForce.Ioc, 3_000)?,
+    })?
+    // Verify Long vs Short position side affects snapshot_hash.positions_digest!
+    let snap_before_flip: VenueSnapshotHash = v_ex.snapshot_hash()
+    let l1_pos_orig: blood_margin.Position = v_ex.positions.lookup(1) ?? fail Error.InvariantViolation
+    v_ex.positions.insert(1, blood_margin.Position { side: blood_margin.PositionSide.Short, ..l1_pos_orig })
+    assert v_ex.snapshot_hash().positions_digest != snap_before_flip.positions_digest
+    v_ex.positions.insert(1, l1_pos_orig)
+
+    let _ = v_ex.process_event(PerpEvent.UpdateMarkPrice { mark_price: 80_000_000, timestamp_ns: 4_000 })?
+    let s_liq_ex: PerpStepOutput = v_ex.process_event(PerpEvent.SweepLiquidations { timestamp_ns: 5_000 })?
+    assert s_liq_ex.liquidated_traders == [1, 2]
+    assert v_ex.wallet_balance(1)? == 0i64
+    assert v_ex.wallet_balance(2)? == 0i64
+    // Insurance fund depleted to EXACT 0!
+    assert v_ex.verify_invariants()?.insurance_fund_balance == 0i64
+    // Now backstop holds Long 2.0 BTC and ins_bal == 0: positive funding (backstop pays) MUST fail with InsufficientInsuranceFund!
+    assert (try v_ex.process_event(PerpEvent.SettleFunding { funding_rate_scaled: 100_000i64, timestamp_ns: 6_000 })) == .Err(Error.InsufficientInsuranceFund)
+    // Negative funding credits backstop; then positive funding of exact same amount drains ins_bal back to exact 0!
+    let _ = v_ex.process_event(PerpEvent.SettleFunding { funding_rate_scaled: -100_000i64, timestamp_ns: 7_000 })?
+    assert v_ex.verify_invariants()?.insurance_fund_balance > 0i64
+    let _ = v_ex.process_event(PerpEvent.SettleFunding { funding_rate_scaled: 100_000i64, timestamp_ns: 8_000 })?
+    assert v_ex.verify_invariants()?.insurance_fund_balance == 0i64
+    assert verify_perp_genesis_replay(v_ex)?.bit_for_bit_identical
+
+    // Fault-injection: force PERP_INSURANCE_FUND_ID negative -> caught by BOTH verify_invariants AND SweepLiquidations!
+    let bad_ins_id: blood_ledger.U128 = v_ex.clock.next_transfer_id()?
+    let bad_ins_ts: u64 = v_ex.clock.next_ledger_ts()?
+    v_ex.ledger.post_transfer(blood_ledger.Transfer.new(
+        bad_ins_id,
+        blood_ledger.U128.from_u64(PERP_INSURANCE_FUND_ID),
+        blood_ledger.U128.from_u64(PERP_TREASURY_ID),
+        blood_ledger.U128.from_u64(1),
+        PERP_LEDGER_USD,
+        PERP_TX_LIQUIDATION,
+        bad_ins_ts,
+    )) catch { e => fail Error.LedgerError(e) }
+    assert (try v_ex.verify_invariants()) == .Err(Error.InvariantViolation)
+    assert (try v_ex.process_event(PerpEvent.SweepLiquidations { timestamp_ns: 9_000 })) == .Err(Error.InvariantViolation)
 }
