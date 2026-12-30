@@ -2,7 +2,7 @@
 
 Deterministic, zero-float multi-venue reference exchange written in [Blood](https://github.com/anomalyco/blood), composing all seven zero-capability (`caps: []`) [`blood-finance`](https://github.com/blood-finance) primitives into Cash Equities and Perpetual Futures venues with bit-for-bit genesis replay verification.
 
-> **Pre-alpha / unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`); not audited and not intended for production real-money trading.
+> **Pre-alpha / unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`); not audited and not intended for production real-money trading.
 
 ## Architecture: 7 `caps: []` Primitives, 2 Venue Profiles, 1 Deterministic Core
 
@@ -71,9 +71,9 @@ blood pkg lock && blood build blood_exchange.main --release -o ./blood-exchange
 
 ## Verification & Performance Scorecard
 
-Verified on Apple M4 Max (`macos-arm64`, Blood `0.0.26` `#26b18274`; benchmark timings vary with CPU model and machine load):
+Check/lint/test verified on Blood `0.0.28` `#43475fb3`; fuzz/mutants/benchmarks measured on Apple M4 Max (`macos-arm64`, Blood `0.0.26` `#26b18274`; benchmark timings vary with CPU model and machine load):
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, Apple M4 Max) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: [.Stdio, .Env]` on CLI only · **7/7** `blood-finance` GitHub deps locked at `caps: []` · zero venue `needs {}` · zero floats |
 | **Checks & Sanitizers** | `blood check --all-errors` · **`0` lint findings** (`{"lexicon": true}`) · **16/16** VM & `-O3` · `--guard=underflow` · `--asan` |
